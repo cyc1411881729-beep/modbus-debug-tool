@@ -120,7 +120,6 @@ function renderControl() {
     ? "配置已保存到 " + (S.configFile.split("/").pop() || "modbus_config.yaml") + " · " + S.webEngine
     : "加载中…";
   $("version").textContent = S.version || "–";
-  $("stepVersion").textContent = S.version || "–";
   $("webEngine").textContent = S.webEngine || "FastAPI";
   $("configPath").textContent = S.configFile || "–";
   $("stepConfigPath").textContent = S.configFile || "modbus_config.yaml";
@@ -148,34 +147,33 @@ function renderSlaveTabs() {
   });
   html += '<button type="button" class="btn-primary" data-action="add-device">＋ 添加设备</button>';
   $("slaveTabs").innerHTML = html;
-  var ps = $("pointsSection");
-  if (ps) ps.style.display = S.deviceKind === "master" ? "none" : "";
+  var isMaster = S.deviceKind === "master";
+  $("pointsSection").className = "card" + (isMaster ? " hidden" : "");
+  $("masterSection").className = "card" + (isMaster ? "" : " hidden");
 }
 function renderSlaveCard() {
   if (S.deviceKind === "master") {
     var m = curMaster();
-    if (!m) { $("simSlaveCard").innerHTML = '<p class="empty">还没有主站设备，点「添加设备」选主站添加。</p>'; return; }
-    $("simSlaveCard").innerHTML =
+    if (!m) { $("deviceCard").innerHTML = '<p class="empty">还没有主站设备，点「添加设备」选主站添加。</p>'; return; }
+    $("deviceCard").innerHTML =
       '<div class="flexwrap" style="gap:8px 16px">' +
       '<span style="font-weight:700">主站 · ' + esc(m.name) + "</span>" +
       '<span class="mono" style="font-size:14px">连接 ' + esc(m.host) + ":" + m.port + " · Unit ID " + m.unitId + "</span>" +
       '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 轮询 " + m.pollIntervalMs + "ms</span>" +
       '<span style="margin-left:auto" class="flexwrap">' +
-      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '">导出设备 YAML</button>' +
-      '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备（YAML）</button>' +
-      '<button type="button" class="btn-primary" data-action="goto-master">去主站调试</button></span></div>' +
-      '<p class="desc" style="margin-top:8px">扫描范围、轮询间隔和监视点位在下面「主站调试」的 slaveCard 里改，随设备一起保存；日志区已切到这台主站设备。</p>';
+      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '">导出 YAML</button>' +
+      '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>';
     return;
   }
   var slave = curSlave();
-  if (!slave) { $("simSlaveCard").innerHTML = '<p class="empty">还没有从站。</p>'; return; }
+  if (!slave) { $("deviceCard").innerHTML = '<p class="empty">还没有从站。</p>'; return; }
   var html = '<div class="flexwrap" style="gap:8px 16px">' +
     '<span style="font-weight:700"><span class="led' + (S.running ? " led-on" : "") + '"></span> ' + esc(slave.name) + "</span>" +
     '<span class="mono" style="font-size:14px">Unit ID ' + slave.unitId + " · TCP 端口 " + slave.port + "</span>" +
     '<span class="meta">' + protocolLabel(slave.protocol) + " · 主站连接：电脑的局域网 IP : " + slave.port + "，站号填 " + slave.unitId + "</span>" +
     '<span style="margin-left:auto" class="flexwrap">' +
-    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '">导出设备 YAML</button>' +
-    '<button type="button" class="btn" data-action="edit-slave">编辑设备（YAML）</button></span></div>';
+    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '">导出 YAML</button>' +
+    '<button type="button" class="btn" data-action="edit-slave">编辑设备</button></span></div>';
   if (slave.port < 1024) {
     html += '<p class="warn-text">提示：' + slave.port + " 是特权端口，Linux/macOS 上运行可能要 sudo，或者把端口改成 1502 这类高端口（主站那边也要改一致）。</p>";
   }
@@ -190,7 +188,7 @@ function renderSlaveCard() {
       "<span>已定义 " + defined + "</span></button>";
   });
   html += "</div>";
-  $("simSlaveCard").innerHTML = html;
+  $("deviceCard").innerHTML = html;
 }
 function pointBadges(p) {
   var html = "";
@@ -234,6 +232,7 @@ function pagerHtml(count, pageSize) {
     '" aria-label="跳转到地址" placeholder="跳到地址" class="small-input"><button type="submit" class="btn">跳转</button></form></div>';
 }
 function renderPoints() {
+  if (S.deviceKind === "master") return;
   var slave = curSlave();
   if (!slave) return;
   var area = S.area;
@@ -280,7 +279,7 @@ function renderPoints() {
         (p ? "编辑" : "定义") + "</button></span></div>";
     });
     html += "</div>";
-    if (count === 0) html += '<p class="empty">这个区数量是 0，在「编辑从站（YAML）」里改 counts，或新增点位时会自动扩。</p>';
+    if (count === 0) html += '<p class="empty">这个区数量是 0，在「编辑设备」里改四区数量，或新增点位时会自动扩。</p>';
     if (count > pageSize) html += pagerHtml(count, pageSize);
   } else {
     var defined = S.cfg.points.filter(function (p) { return p.slaveId === slave.id && p.area === area; })
@@ -324,18 +323,10 @@ function renderBatch() {
 }
 
 function renderMaster() {
+  if (S.deviceKind !== "master") return;
   var master = curMaster();
-  var html = "";
-  S.cfg.masters.forEach(function (m) {
-    html += '<button type="button" class="' + (master && m.id === master.id ? "btn-active" : "btn") +
-      '" aria-pressed="' + (master && m.id === master.id) + '" data-action="select-master" data-id="' + esc(m.id) + '">' +
-      esc(m.name) + ' <span class="mono" style="font-size:12px;opacity:.8">' + esc(m.host) + ":" + m.port +
-      " U" + m.unitId + " " + (m.protocol === "rtu" ? "RTU" : "TCP") + "</span></button>";
-  });
-  html += '<button type="button" class="btn" data-action="add-master-device">＋ 添加设备（主站）</button>';
-  $("masterTabs").innerHTML = html;
   if (!master) {
-    $("masterBody").innerHTML = '<p class="empty">还没有主站设备，点「添加设备」选主站，用 YAML 填要连接的从站 IP、端口和 Unit ID。</p>';
+    $("masterBody").innerHTML = '<p class="empty">还没有主站设备，点「添加设备」选主站添加。</p>';
     renderMasterResult();
     return;
   }
@@ -344,17 +335,7 @@ function renderMaster() {
   var isRead = S.fc <= 4;
   var isMulti = S.fc === 15 || S.fc === 16;
   var valueLabel = isRead ? "读取数量" : S.fc === 5 ? "值（1=ON，0=OFF）" : isMulti ? "值列表（逗号分开）" : "写入值";
-  html = '<div class="flexwrap" style="margin-top:12px;gap:4px 16px">' +
-    '<span class="mono" style="font-size:14px">' + esc(master.host) + ":" + master.port + " · Unit ID " + master.unitId + "</span>" +
-    '<span class="meta">' + protocolLabel(master.protocol) + " · 超时 " + master.timeoutSec + "s</span>" +
-    '<span style="margin-left:auto" class="flexwrap">' +
-    '<button type="button" class="btn" data-action="master-test">测试连接</button>' +
-    '<button type="button" class="btn" data-action="export-masters">导出连接 YAML</button>' +
-    '<button type="button" class="btn" data-action="import-masters">导入连接 YAML</button>' +
-    '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备（YAML）</button>' +
-    '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(master.id) + '">导出设备 YAML</button>' +
-    '<button type="button" class="btn" data-action="edit-master">编辑连接</button></span></div>' +
-    '<form data-form="master-exec" class="form-grid">' +
+  var html =     '<form data-form="master-exec" class="form-grid">' +
     '<label><span class="label">功能码</span><select id="fcSelect" class="input" aria-label="功能码">' +
     fcOptions.map(function (o) {
       return '<option value="' + o[0] + '"' + (S.fc === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
@@ -362,24 +343,21 @@ function renderMaster() {
     '<label><span class="label">起始地址（0 起）</span><input name="addr" id="masterAddr" type="number" min="0" max="65535" value="' + esc(S.masterAddr) + '" class="input"></label>' +
     '<label class="span2"><span class="label">' + valueLabel + '</span><input name="value" id="masterValue" type="text" value="' + esc(S.masterValue) + '" class="input"></label>' +
     '<div style="display:flex;align-items:flex-end"><button type="submit" class="btn-primary" style="width:100%">发送</button></div></form>';
-  html += slaveCardHtml(master);
+  html += scanHtml(master);
   $("masterBody").innerHTML = html;
   renderMasterResult();
 }
-function slaveCardHtml(master) {
-  var html = '<div id="slaveCard" class="scan-card">' +
-    '<div class="flexwrap"><h3>从站卡片 slaveCard · ' + esc(master.name) +
-    ' <span class="mono meta" style="font-size:14px;font-weight:400">' + esc(master.host) + ":" + master.port +
-    " Unit " + master.unitId + "</span></h3>" +
-    '<span style="margin-left:auto" class="flexwrap" >' +
+function scanHtml(master) {
+  var html = '<div class="scan-card">' +
+    '<div class="flexwrap" style="align-items:flex-end">' +
     '<label><span class="label">全局轮询间隔（毫秒）</span>' +
     '<input type="number" min="200" max="3600000" step="100" value="' + master.pollIntervalMs +
     '" aria-label="全局轮询间隔毫秒" class="small-input" style="width:112px" data-setting="poll-interval"></label>' +
-    '<button type="button" class="btn" data-action="scan-all" style="align-self:flex-end">全部扫描</button>' +
+    '<button type="button" class="btn" data-action="scan-all">全部扫描</button>' +
     '<button type="button" class="' + (S.polling ? "btn" : "btn-primary") + '" aria-pressed="' + S.polling +
-    '" data-action="toggle-polling" style="align-self:flex-end">' + (S.polling ? "⏸ 停止轮询" : "▶ 开始轮询") + "</button>" +
-    "</span></div>" +
-    '<p class="desc">四区各设起始地址和扫描数量，点扫描读一遍；开始轮询后按全局间隔自动刷新四区，监视点位按各自间隔刷新。线圈点格子直接写 ON/OFF，保持寄存器点格子后在下方改值写入。扫描设置和轮询间隔都会保存到 YAML。</p>';
+    '" data-action="toggle-polling">' + (S.polling ? "⏸ 停止轮询" : "▶ 开始轮询") + "</button>" +
+    "</div>" +
+    '<p class="desc">四区各设起始地址和扫描数量；线圈点格子直接写 ON/OFF，保持寄存器点格子改值写入。设置随设备保存。</p>';
   AREAS.forEach(function (a) {
     var range = master.scan[a];
     var res = S.scanResults[a];
@@ -612,19 +590,9 @@ function scopedLogs() {
   });
 }
 function renderLogScope() {
-  var html = '<button type="button" class="' + (S.logScope.kind === "all" ? "btn-active" : "btn") +
-    '" aria-pressed="' + (S.logScope.kind === "all") + '" data-action="log-scope" data-kind="all" data-id="">全部</button>';
-  S.cfg.slaves.forEach(function (s) {
-    var active = S.logScope.kind === "slave" && S.logScope.id === s.id;
-    html += '<button type="button" class="' + (active ? "btn-active" : "btn") + '" aria-pressed="' + active +
-      '" data-action="log-scope" data-kind="slave" data-id="' + esc(s.id) + '">从站 · ' + esc(s.name) + "</button>";
-  });
-  S.cfg.masters.forEach(function (m) {
-    var active = S.logScope.kind === "master" && S.logScope.id === m.id;
-    html += '<button type="button" class="' + (active ? "btn-active" : "btn") + '" aria-pressed="' + active +
-      '" data-action="log-scope" data-kind="master" data-id="' + esc(m.id) + '">主站 · ' + esc(m.name) + "</button>";
-  });
-  $("logScope").innerHTML = html;
+  var all = S.logScope.kind === "all";
+  $("logScope").innerHTML = '<button type="button" class="btn" aria-pressed="' + all +
+    '" data-action="log-scope-toggle">' + (all ? "只看当前设备" : "看全部日志") + "</button>";
 }
 function renderLogs() {
   if (!S.cfg) return;
@@ -742,29 +710,84 @@ function renderPointEditor() {
     "</div></form>";
   $("modalRoot").innerHTML = modalHtml((p ? "编辑" : "新增") + AREA[area].label + "点位 · " + slave.name, html);
 }
+function deviceFormDefaults(deviceType, device) {
+  if (device) return clone(device);
+  if (deviceType === "master") {
+    return {name: "新主站", host: "127.0.0.1",
+      port: S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502,
+      unitId: S.cfg.slaves[0] ? S.cfg.slaves[0].unitId : 1,
+      protocol: "tcp", timeoutSec: 3};
+  }
+  var nextUnit = Math.min(247, Math.max.apply(null, S.cfg.slaves.map(function (x) { return x.unitId; }).concat([0])) + 1);
+  return {name: "新从站", unitId: nextUnit,
+    port: S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502, protocol: "tcp",
+    coilCount: 24, discreteCount: 16, holdingCount: 1000, inputCount: 100};
+}
 function openDeviceEditor(deviceType, device) {
-  S.editor = {type: "device", deviceType: deviceType, device: device, yaml: "", error: "", confirmDelete: false, loaded: false};
+  S.editor = {type: "device", deviceType: deviceType, device: device, mode: "form",
+    form: deviceFormDefaults(deviceType, device),
+    yaml: "", error: "", confirmDelete: false, loaded: false};
   renderDeviceEditor();
-  loadDeviceYaml();
 }
 function openSlaveEditor(slave) { openDeviceEditor("slave", slave); }
 function loadDeviceYaml() {
   var ed = S.editor;
-  if (!ed || ed.type !== "device") return;
+  if (!ed || ed.type !== "device" || ed.loaded) return;
   var url;
   if (ed.device) {
     url = "/api/devices/" + ed.deviceType + "/" + encodeURIComponent(ed.device.id) + ".yaml";
   } else if (ed.deviceType === "master") {
     url = "/api/device-template?type=master&port=" + (S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502);
   } else {
-    url = "/api/device-template?type=slave&unit_id=" + Math.min(247, Math.max.apply(null, S.cfg.slaves.map(function (s) { return s.unitId; }).concat([0])) + 1) +
+    url = "/api/device-template?type=slave&unit_id=" + Math.min(247, Math.max.apply(null, S.cfg.slaves.map(function (x) { return x.unitId; }).concat([0])) + 1) +
       "&port=" + (S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502);
   }
   fetch(url).then(function (r) { return r.text(); }).then(function (text) {
-    if (S.editor === ed) { ed.yaml = text; ed.loaded = true; renderDeviceEditor(); }
+    if (S.editor === ed) { ed.yaml = text; ed.loaded = true; if (ed.mode === "yaml") renderDeviceEditor(); }
   }).catch(function (e) {
     if (S.editor === ed) { ed.error = "YAML 加载失败：" + e.message; renderDeviceEditor(); }
   });
+}
+function captureDeviceForm() {
+  var ed = S.editor;
+  var form = $("deviceForm");
+  if (!ed || !form) return;
+  var fd = formData(form);
+  Object.keys(fd).forEach(function (k) { ed.form[k] = fd[k]; });
+}
+function deviceFormHtml(ed) {
+  var f = ed.form;
+  var isMaster = ed.deviceType === "master";
+  function num(name, label, val, min, max, step) {
+    return '<label><span class="label">' + label + '</span><input name="' + name +
+      '" type="number" min="' + min + '" max="' + max + '"' + (step ? ' step="' + step + '"' : "") +
+      ' value="' + esc(val) + '" class="input"></label>';
+  }
+  var html = '<form id="deviceForm" class="modal-form"><div class="modal-grid">' +
+    '<label class="span2"><span class="label">名称</span><input name="name" type="text" maxlength="60" value="' +
+    esc(f.name || "") + '" class="input"></label>';
+  if (isMaster) {
+    html += '<label><span class="label">要连接的 IP / 主机名</span><input name="host" type="text" maxlength="255" value="' +
+      esc(f.host || "127.0.0.1") + '" placeholder="192.168.1.10" class="input"></label>' +
+      num("port", "端口", f.port, 1, 65535) +
+      num("unitId", "Unit ID（站号 0~247）", f.unitId, 0, 247) +
+      num("timeoutSec", "超时（秒）", f.timeoutSec, 0.5, 30, 0.5);
+  } else {
+    html += num("unitId", "Unit ID（站号 1~247）", f.unitId, 1, 247) +
+      num("port", "监听端口", f.port, 1, 65535) +
+      num("coilCount", "线圈数量", f.coilCount, 0, 65536) +
+      num("discreteCount", "离散输入数量", f.discreteCount, 0, 65536) +
+      num("holdingCount", "保持寄存器数量", f.holdingCount, 0, 65536) +
+      num("inputCount", "输入寄存器数量", f.inputCount, 0, 65536);
+  }
+  html += '<label class="span2"><span class="label">协议</span><select name="protocol" class="input" aria-label="协议">' +
+    '<option value="tcp"' + (f.protocol === "tcp" ? " selected" : "") + ">标准 Modbus TCP</option>" +
+    '<option value="rtu"' + (f.protocol === "rtu" ? " selected" : "") + ">TCP 转 RTU（RTU over TCP，带 CRC）</option>" +
+    "</select></label></div></form>" +
+    '<p class="desc">' + (isMaster
+      ? "保存后选中这台主站，下方就会出现主站调试（扫描/轮询/写入）。扫描范围和监视点位在调试区里改。"
+      : "保存后在点位区定义点位和模拟数据；需要带点位一起导入时用上面的 YAML 方式。") + "</p>";
+  return html;
 }
 function renderDeviceEditor() {
   var ed = S.editor;
@@ -772,26 +795,35 @@ function renderDeviceEditor() {
   var isMaster = ed.deviceType === "master";
   var html = "";
   if (!device) {
-    html += '<div class="flexwrap" style="margin-bottom:8px" role="radiogroup" aria-label="设备类型">' +
-      '<span class="label" style="align-self:center">设备类型：</span>' +
+    html += '<div class="flexwrap" style="margin-bottom:12px" role="radiogroup" aria-label="设备类型">' +
+      '<span class="label" style="align-self:center;margin:0">设备类型：</span>' +
       '<label style="display:flex;align-items:center;gap:4px;font-size:14px"><input type="radio" name="deviceType" value="slave"' +
-      (!isMaster ? " checked" : "") + '>从站（模拟设备，被主站连接）</label>' +
+      (!isMaster ? " checked" : "") + '>从站（模拟设备）</label>' +
       '<label style="display:flex;align-items:center;gap:4px;font-size:14px"><input type="radio" name="deviceType" value="master"' +
       (isMaster ? " checked" : "") + '>主站（连接从站调试）</label></div>';
   }
-  html += '<p class="desc">' + (isMaster
-    ? "直接改下面的 YAML，或粘贴导出的主站设备 YAML，或导入 .yaml 文件。host/port/unit_id 是要连接的从站地址；scan 是四区扫描范围，watch 是指定点位轮询。"
-    : "直接改下面的 YAML，或粘贴导出的从站设备 YAML，或导入 .yaml 文件。counts 是四区点位数量，未定义地址读出来是 0；points 里写了超出 counts 的地址会自动把 counts 扩到够用。") +
-    (device ? " 保存后设备按 YAML 整体替换，立即生效。" : " 模板带了示例，改成你的设备后点校验并添加。") + "</p>" +
-    '<div class="flexwrap" style="margin-top:8px">' +
-    '<label class="btn" style="cursor:pointer">导入 YAML 文件' +
-    '<input type="file" id="deviceYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的设备 YAML 文件" class="hidden"></label>' +
-    '<button type="button" class="btn" data-action="export-device-yaml-text">导出设备 YAML</button></div>' +
-    '<textarea id="deviceYamlText" class="yaml-text" aria-label="设备 YAML" spellcheck="false" placeholder="加载 YAML 中…">' +
-    esc(ed.yaml) + "</textarea>" +
-    (ed.error ? '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>" : "") +
-    '<div class="flexwrap" style="margin-top:12px">' +
-    '<button type="button" class="btn-primary" data-action="save-device-yaml">' + (device ? "校验并保存" : "校验并添加") + "</button>" +
+  html += '<div class="flexwrap" style="margin-bottom:12px" role="group" aria-label="添加方式">' +
+    '<button type="button" class="' + (ed.mode === "form" ? "btn-active" : "btn") +
+    '" aria-pressed="' + (ed.mode === "form") + '" data-action="device-mode" data-mode="form">图形填写</button>' +
+    '<button type="button" class="' + (ed.mode === "yaml" ? "btn-active" : "btn") +
+    '" aria-pressed="' + (ed.mode === "yaml") + '" data-action="device-mode" data-mode="yaml">YAML 导入 / 编辑</button></div>';
+  if (ed.mode === "form") {
+    html += deviceFormHtml(ed);
+  } else {
+    html += '<p class="desc">直接改 YAML、粘贴导出的设备 YAML，或导入 .yaml 文件。' +
+      (isMaster ? "host/port/unit_id 是要连接的从站地址，scan 是四区扫描范围，watch 是监视点位。"
+                : "counts 是四区点位数量，points 可带点位一起导入。") + "</p>" +
+      '<div class="flexwrap" style="margin-top:8px">' +
+      '<label class="btn" style="cursor:pointer">导入 YAML 文件' +
+      '<input type="file" id="deviceYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的设备 YAML 文件" class="hidden"></label>' +
+      '<button type="button" class="btn" data-action="export-device-yaml-text">导出设备 YAML</button></div>' +
+      '<textarea id="deviceYamlText" class="yaml-text" aria-label="设备 YAML" spellcheck="false" placeholder="加载 YAML 中…">' +
+      esc(ed.yaml) + "</textarea>";
+  }
+  if (ed.error) html += '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>";
+  html += '<div class="flexwrap" style="margin-top:12px">' +
+    '<button type="button" class="btn-primary" data-action="' + (ed.mode === "form" ? "save-device-form" : "save-device-yaml") + '">' +
+    (device ? "保存设备" : "添加设备") + "</button>" +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
     (device && (isMaster || S.cfg.slaves.length > 1)
       ? '<button type="button" class="btn-danger" style="margin-left:auto" data-action="delete-device">' +
@@ -799,25 +831,91 @@ function renderDeviceEditor() {
       : "") +
     "</div>";
   $("modalRoot").innerHTML = modalHtml(
-    device ? "编辑" + (isMaster ? "主站" : "从站") + "设备（YAML）· " + device.name : "添加设备", html, true);
+    device ? "编辑" + (isMaster ? "主站" : "从站") + "设备 · " + device.name : "添加设备", html, true);
   var fileInput = $("deviceYamlFile");
   if (fileInput) {
     fileInput.addEventListener("change", function (ev) {
       var file = ev.target.files && ev.target.files[0];
       if (!file) return;
-      file.text().then(function (text) { ed.yaml = text; ed.error = ""; renderDeviceEditor(); });
+      file.text().then(function (text) { ed.yaml = text; ed.loaded = true; ed.error = ""; renderDeviceEditor(); });
     });
   }
   document.querySelectorAll('input[name="deviceType"]').forEach(function (radio) {
     radio.addEventListener("change", function () {
       if (radio.checked && ed.deviceType !== radio.value) {
         ed.deviceType = radio.value;
+        ed.form = deviceFormDefaults(ed.deviceType, null);
         ed.yaml = ""; ed.error = ""; ed.loaded = false;
         renderDeviceEditor();
-        loadDeviceYaml();
+        if (ed.mode === "yaml") loadDeviceYaml();
       }
     });
   });
+}
+function saveDeviceForm() {
+  var ed = S.editor;
+  captureDeviceForm();
+  var f = ed.form;
+  var isMaster = ed.deviceType === "master";
+  function fail(msg) { ed.error = msg; renderDeviceEditor(); }
+  var name = String(f.name || "").trim();
+  var port = Number(f.port), unitId = Number(f.unitId);
+  if (!name) { fail("给设备起个名字。"); return; }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) { fail("端口要在 1~65535。"); return; }
+  if (!Number.isInteger(unitId) || unitId < (isMaster ? 0 : 1) || unitId > 247) {
+    fail("Unit ID（站号）要在 " + (isMaster ? "0" : "1") + "~247。"); return;
+  }
+  var next = clone(S.cfg);
+  var deviceId;
+  if (isMaster) {
+    var host = String(f.host || "").trim();
+    var timeoutSec = Number(f.timeoutSec);
+    if (!host || /\s/.test(host)) { fail("IP / 主机名不能为空，也不能带空格，如 192.168.1.10。"); return; }
+    if (!isFinite(timeoutSec) || timeoutSec < 0.5 || timeoutSec > 30) { fail("超时要在 0.5~30 秒。"); return; }
+    var oldM = ed.device;
+    deviceId = oldM ? oldM.id : uid();
+    var master = {id: deviceId, name: name, host: host, port: port, unitId: unitId,
+      protocol: f.protocol === "rtu" ? "rtu" : "tcp", timeoutSec: timeoutSec,
+      pollIntervalMs: oldM ? oldM.pollIntervalMs : 1000,
+      scan: oldM ? oldM.scan : {coil: {start: 0, count: 24}, discrete: {start: 0, count: 16},
+        holding: {start: 0, count: 20}, input: {start: 0, count: 20}},
+      watch: oldM ? oldM.watch : []};
+    var foundM = false;
+    next.masters = next.masters.map(function (m) {
+      if (m.id === deviceId) { foundM = true; return master; }
+      return m;
+    });
+    if (!foundM) next.masters.push(master);
+    S.deviceKind = "master"; S.masterId = deviceId;
+    S.logScope = {kind: "master", id: deviceId};
+    S.scanResults = {}; S.watchValues = {}; S.writeTarget = null;
+  } else {
+    var counts = {};
+    var keys = ["coilCount", "discreteCount", "holdingCount", "inputCount"];
+    for (var i = 0; i < keys.length; i++) {
+      var v = Number(f[keys[i]]);
+      if (!Number.isInteger(v) || v < 0 || v > 65536) { fail("四区点位数量要在 0~65536。"); return; }
+      counts[keys[i]] = v;
+    }
+    var oldS = ed.device;
+    deviceId = oldS ? oldS.id : uid();
+    var slave = {id: deviceId, name: name, unitId: unitId, port: port,
+      protocol: f.protocol === "rtu" ? "rtu" : "tcp",
+      coilCount: counts.coilCount, discreteCount: counts.discreteCount,
+      holdingCount: counts.holdingCount, inputCount: counts.inputCount};
+    var foundS = false;
+    next.slaves = next.slaves.map(function (x) {
+      if (x.id === deviceId) { foundS = true; return slave; }
+      return x;
+    });
+    if (!foundS) next.slaves.push(slave);
+    S.deviceKind = "slave"; S.slaveId = deviceId;
+    S.logScope = {kind: "slave", id: deviceId};
+  }
+  var wasEdit = !!ed.device;
+  closeEditor();
+  saveConfig(next, wasEdit ? "设备已保存，立即生效。"
+    : "已添加" + (isMaster ? "主站" : "从站") + "设备「" + name + "」。");
 }
 function openMasterEditor(master) {
   S.editor = {type: "master", master: master, protocol: master ? master.protocol : "tcp", error: "", confirmDelete: false};
@@ -839,7 +937,7 @@ function renderMasterEditor() {
     '<option value="tcp"' + (ed.protocol === "tcp" ? " selected" : "") + ">标准 Modbus TCP（MBAP 头）</option>" +
     '<option value="rtu"' + (ed.protocol === "rtu" ? " selected" : "") + ">TCP 转 RTU（RTU over TCP，带 CRC）</option>" +
     "</select></label></div>" +
-    '<p class="desc">扫描范围、轮询间隔和监视点位在 slaveCard 里改，会随连接一起保存；这里改连接参数不会清掉它们。</p>' +
+    '<p class="desc">扫描范围、轮询间隔和监视点位在主站卡片下的调试区改，会随连接一起保存；这里改连接参数不会清掉它们。</p>' +
     (ed.error ? '<p class="error-text">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap"><button type="submit" class="btn-primary">保存连接</button>' +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
@@ -957,9 +1055,6 @@ document.addEventListener("click", function (ev) {
     S.scanResults = {}; S.watchValues = {}; S.writeTarget = null;
     persistUi();
     renderAll();
-  } else if (action === "goto-master") {
-    var ms = $("masterSection");
-    if (ms) ms.scrollIntoView({behavior: "smooth"});
   } else if (action === "export-device") {
     var dtype = btn.getAttribute("data-type") || "slave";
     downloadUrl("/api/devices/" + dtype + "/" + encodeURIComponent(btn.getAttribute("data-id")) + ".yaml");
@@ -1053,8 +1148,13 @@ document.addEventListener("click", function (ev) {
       if (m.id === master.id) m.watch = m.watch.filter(function (x) { return x.id !== btn.getAttribute("data-id"); });
     });
     saveConfig(next, "监视点位已删除。", true);
-  } else if (action === "log-scope") {
-    S.logScope = {kind: btn.getAttribute("data-kind"), id: btn.getAttribute("data-id")};
+  } else if (action === "log-scope-toggle") {
+    if (S.logScope.kind === "all") {
+      S.logScope = S.deviceKind === "master"
+        ? {kind: "master", id: S.masterId} : {kind: "slave", id: S.slaveId};
+    } else {
+      S.logScope = {kind: "all", id: ""};
+    }
     renderLogs();
   } else if (action === "close-editor") {
     closeEditor();
@@ -1065,6 +1165,16 @@ document.addEventListener("click", function (ev) {
     nextCfg.points = nextCfg.points.filter(function (p) { return p.id !== edp.point.id; });
     closeEditor();
     saveConfig(nextCfg, "已删除点位「" + (edp.point.name || edp.point.address) + "」。");
+  } else if (action === "device-mode") {
+    var edMode = S.editor;
+    if (edMode.mode === "form") captureDeviceForm();
+    if (edMode.mode === "yaml" && $("deviceYamlText")) edMode.yaml = $("deviceYamlText").value;
+    edMode.mode = btn.getAttribute("data-mode");
+    edMode.error = "";
+    renderDeviceEditor();
+    if (edMode.mode === "yaml") loadDeviceYaml();
+  } else if (action === "save-device-form") {
+    saveDeviceForm();
   } else if (action === "export-device-yaml-text" || action === "export-slave-yaml-text") {
     var yamlText = $("deviceYamlText").value;
     downloadText((S.editor.deviceType === "master" ? "master_device.yaml" : "slave_device.yaml"),
@@ -1343,10 +1453,6 @@ document.addEventListener("submit", function (ev) {
     saveConfig(nextM, existsM ? "连接已保存。" : "已添加连接「" + mname + "」。");
   }
 });
-function downloadProgram() {
-  downloadUrl("/api/config.yaml");
-  setNotice("已下载当前配置 YAML，可在「导入」里恢复，或作为 modbus_config.yaml 使用。");
-}
 $("btnPause").addEventListener("click", function () {
   api("/api/pause", {running: !S.running}).then(function (data) {
     S.running = data.running;
@@ -1361,8 +1467,6 @@ $("btnResetValues").addEventListener("click", function () {
     pollLogs();
   }).catch(function (e) { setNotice("重置失败：" + e.message); });
 });
-$("btnDownload").addEventListener("click", downloadProgram);
-$("btnDownload2").addEventListener("click", downloadProgram);
 $("btnAddPoint").addEventListener("click", function () {
   var slave = curSlave();
   if (slave) openPointEditor(S.area, firstFree(slave, S.area));
@@ -1471,30 +1575,6 @@ $("btnExportJson").addEventListener("click", function () {
 });
 $("btnExportCsv").addEventListener("click", function () {
   downloadText("modbus_points.csv", configToCsv(S.cfg), "text/csv;charset=utf-8");
-});
-$("btnCopyCode").addEventListener("click", function () {
-  fetch("/api/config.yaml").then(function (r) { return r.text(); }).then(function (code) {
-    return navigator.clipboard.writeText(code);
-  }).then(function () {
-    setNotice("配置 YAML 已复制。");
-  }).catch(function () {
-    setNotice("复制没成功，点「查看配置 YAML」手动全选复制。");
-  });
-});
-$("btnViewCode").addEventListener("click", function () {
-  var el = $("codeView");
-  if (S.codeShown) {
-    S.codeShown = false;
-    el.className = "code-view hidden";
-    $("btnViewCode").textContent = "查看配置 YAML";
-    return;
-  }
-  fetch("/api/config.yaml").then(function (r) { return r.text(); }).then(function (code) {
-    el.textContent = code;
-    el.className = "code-view";
-    S.codeShown = true;
-    $("btnViewCode").textContent = "收起配置 YAML";
-  }).catch(function (e) { setNotice("代码加载失败：" + e.message); });
 });
 function refreshState() {
   return api("/api/state").then(function (data) {

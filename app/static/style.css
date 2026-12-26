@@ -4,6 +4,7 @@
 body{background:var(--bg);color:var(--text);font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:0}
 .wrap{max-width:1024px;margin:0 auto;padding:16px 12px 40px}
 @media (min-width:640px){.wrap{padding:16px 20px 40px}}
+h1{font-size:20px;margin:0}
 h2{font-size:18px;margin:0}
 h3{font-size:16px;margin:0}
 h4{font-size:15px;margin:0}
@@ -84,7 +85,7 @@ ol.steps code{font-family:ui-monospace,Menlo,Consolas,monospace;color:var(--text
 .empty{font-size:14px;color:var(--dim);padding:12px 0;margin:0}
 footer{margin-top:20px;font-size:13px;color:var(--dim);line-height:1.6}
 .batch-box{background:var(--surface2);border-radius:8px;padding:12px;margin-top:16px}
-.scan-card{border:1px solid var(--border);background:var(--surface2);border-radius:12px;padding:12px;margin-top:16px}
+.scan-card{border-top:1px solid var(--border);padding-top:12px;margin-top:16px}
 .scan-area{border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:12px;margin-top:12px}
 .scan-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
 @media (min-width:640px){.scan-grid{grid-template-columns:repeat(4,1fr)}}

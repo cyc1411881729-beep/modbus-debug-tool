@@ -5,51 +5,53 @@
 <link rel="stylesheet" href="/static/style.css"></head>
 <body>
 <div class="wrap">
-  <section>
-    <div class="flexwrap">
+  <header class="flexwrap">
+    <h1>Modbus 调试工具</h1>
+    <span style="margin-left:auto" class="flexwrap">
       <button type="button" id="btnPause" class="btn">⏸ 暂停模拟</button>
       <button type="button" id="btnResetValues" class="btn">重置数值</button>
-      <button type="button" id="btnDownload" class="btn-primary">⬇ 下载配置 YAML</button>
       <span class="meta" id="saveStatus" role="status">加载中…</span>
-    </div>
-    <p class="desc">本地 Modbus 调试工具（FastAPI）：点「添加设备」选择主站或从站，用 YAML 编辑（可粘贴或导入 .yaml 文件）；单个设备、整份配置都能导出 YAML；保存立即生效并存到程序旁边的 modbus_config.yaml。主站调试有 slaveCard 四区扫描、全局轮询间隔和指定点位各自的轮询间隔，设置随连接保存。日志按从站/连接分开看并显示时间差 Δ。</p>
-    <p id="notice" class="notice hidden" role="status"></p>
-  </section>
+    </span>
+  </header>
+  <p id="notice" class="notice hidden" role="status"></p>
 
-  <section aria-label="设备列表" style="margin-top:16px">
-    <h2>设备</h2>
-    <p class="desc">主站和从站都在这里：点设备看详情和它自己的日志，点「添加设备」选择类型后用 YAML 添加。</p>
+  <section aria-label="设备" style="margin-top:16px">
     <div id="slaveTabs" class="flexwrap"></div>
-    <div id="simSlaveCard" class="card" style="margin-top:12px"><p class="empty">加载中…</p></div>
-  </section>
+    <div id="deviceCard" class="card" style="margin-top:12px"><p class="empty">加载中…</p></div>
 
-  <section aria-label="点位" class="card" id="pointsSection">
-    <div class="flexwrap">
-      <h2 id="pointsTitle">点位</h2>
-      <span style="margin-left:auto" class="flexwrap">
-        <input id="search" class="search" aria-label="搜索点位名称或地址" placeholder="搜名称/地址">
-        <button type="button" id="btnAddPoint" class="btn-primary">＋ 新增点位</button>
-      </span>
-    </div>
-    <p id="pointsHint" class="desc"></p>
-    <div id="pointsBody"></div>
-    <div id="batchArea"></div>
-  </section>
+    <section aria-label="点位" class="card" id="pointsSection">
+      <div class="flexwrap">
+        <h2 id="pointsTitle">点位</h2>
+        <span style="margin-left:auto" class="flexwrap">
+          <input id="search" class="search" aria-label="搜索点位名称或地址" placeholder="搜名称/地址">
+          <button type="button" id="btnAddPoint" class="btn-primary">＋ 新增点位</button>
+        </span>
+      </div>
+      <p id="pointsHint" class="desc"></p>
+      <div id="pointsBody"></div>
+      <div id="batchArea"></div>
+    </section>
 
-  <section aria-label="主站调试" class="card" id="masterSection">
-    <h2>主站调试（连接从站）</h2>
-    <p class="desc">创建连接去连 Modbus 从站，协议可选标准 Modbus TCP，或 TCP 转 RTU（RTU over TCP，带 CRC，适合串口服务器/网关）。下面 slaveCard 四区都能扫描（起始地址+扫描数量），可设全局轮询间隔，指定点位还能各自设间隔；扫描范围、轮询和监视点都随连接保存，也可 YAML 导入/导出。这里发送是真连接。</p>
-    <div id="masterTabs" class="flexwrap" style="margin-top:12px"></div>
-    <div id="masterBody"></div>
-    <div id="masterResult"></div>
+    <section aria-label="主站调试" class="card hidden" id="masterSection">
+      <div class="flexwrap">
+        <h2>主站调试</h2>
+        <span style="margin-left:auto" class="flexwrap">
+          <button type="button" class="btn" data-action="master-test">测试连接</button>
+          <button type="button" class="btn" data-action="export-masters">导出连接 YAML</button>
+          <button type="button" class="btn" data-action="import-masters">导入连接 YAML</button>
+        </span>
+      </div>
+      <div id="masterBody"></div>
+      <div id="masterResult"></div>
+    </section>
   </section>
 
   <section aria-label="日志" class="card">
     <div class="flexwrap">
       <h2>日志</h2>
-      <span class="meta">点上面的设备，这里就只显示它自己的日志；Δ 是和上一条日志的时间差。主站上下线、报文、写入、异常、配置变更都记在这里，也写到日志文件 <span class="mono" id="logFileName">modbus_sim.log</span></span>
+      <span class="meta">跟随当前选中的设备，Δ 是与上一条的时间差；同时写 <span class="mono" id="logFileName">modbus_sim.log</span></span>
+      <span style="margin-left:auto" id="logScope" role="group" aria-label="日志范围"></span>
     </div>
-    <div id="logScope" class="flexwrap" style="margin-top:12px" role="group" aria-label="日志范围"></div>
     <div class="flexwrap" style="margin-top:12px;align-items:flex-end">
       <label><span class="label" id="logFilterLabel">类型过滤</span>
         <select id="logFilter" class="input log-filter" aria-label="日志类型过滤">
@@ -70,31 +72,23 @@
     <div id="logBox" class="log-box" aria-label="日志内容"></div>
   </section>
 
-  <section aria-label="程序与导入导出" class="card">
+  <section aria-label="导入导出" class="card">
     <h2>导入 / 导出</h2>
-    <ol class="steps">
-      <li>当前程序版本 <code id="stepVersion">–</code>（FastAPI，目录结构版，入口 run.py），配置保存在 <code id="stepConfigPath">modbus_config.yaml</code>，在这个网页里改完保存立即生效，下次运行自动加载；接口文档在 <code>/docs</code>。</li>
-      <li>添加设备时选择主站或从站，用 YAML 编辑：粘贴或导入 .yaml 文件；单个设备、整份配置都能导出 YAML 再导入回来。</li>
-      <li>上位机/ESP32 连电脑的局域网 IP + 从站端口 + Unit ID，就是标准 Modbus TCP 从站（或 TCP 转 RTU，取决于从站监听协议）。</li>
-    </ol>
+    <p class="desc">配置保存在 <code id="stepConfigPath">modbus_config.yaml</code>，改完保存立即生效；接口文档在 <code>/docs</code>。</p>
     <div class="flexwrap" style="margin-top:12px">
-      <button type="button" class="btn-primary" id="btnDownload2">⬇ 下载配置 YAML</button>
-      <button type="button" class="btn" id="btnCopyCode">复制配置 YAML</button>
-      <button type="button" class="btn" id="btnViewCode">查看配置 YAML</button>
-      <button type="button" class="btn" id="btnExportYaml">导出配置 YAML</button>
+      <button type="button" class="btn-primary" id="btnExportYaml">⬇ 导出配置 YAML</button>
       <button type="button" class="btn" id="btnExportMasters">导出连接 YAML</button>
       <button type="button" class="btn" id="btnExportJson">导出配置 JSON</button>
       <button type="button" class="btn" id="btnExportCsv">导出点位 CSV</button>
     </div>
-    <pre id="codeView" class="code-view hidden"></pre>
     <form id="webPortForm" class="webport-form">
       <label><span class="label">网页端口（重启程序后生效）</span>
         <input name="webPort" id="webPortInput" type="number" min="1" max="65535" class="input webport-input">
       </label>
       <button type="submit" class="btn">保存端口</button>
     </form>
-    <h3 style="margin-top:20px">导入配置（替换当前配置）</h3>
-    <p class="desc">支持整份配置 YAML（推荐，含主站扫描/轮询设置）、旧 JSON，或 CSV。CSV 每行一个点位：<span class="mono" style="font-size:12px">area,address,name,value,writable,behavior,interval,step,min,max</span>，area 可写 coil / discrete / holding / input 或中文。</p>
+    <h3 style="margin-top:20px">导入整份配置（替换当前配置）</h3>
+    <p class="desc">支持整份配置 YAML（推荐）、旧 JSON，或点位 CSV。</p>
     <div class="flexwrap" style="margin-top:8px">
       <label class="btn" style="cursor:pointer">选择 YAML / JSON / CSV 文件
         <input type="file" id="importFile" accept=".yaml,.yml,.json,.csv,.txt" aria-label="选择要导入的 YAML、JSON 或 CSV 文件" class="hidden">
@@ -106,7 +100,7 @@
       <button type="button" id="btnResetExample" class="btn">恢复示例配置</button>
     </div>
   </section>
-  <footer>程序版本 <span id="version">–</span> · 网页引擎 <span id="webEngine">FastAPI</span> · 配置文件 <span id="configPath">–</span> · 在这个网页里改的设备、点位和界面状态都会保存到 YAML，重启程序不丢失。</footer>
+  <footer>程序版本 <span id="version">–</span> · 网页引擎 <span id="webEngine">FastAPI</span> · 配置文件 <span id="configPath">–</span></footer>
 </div>
 <div id="modalRoot"></div>
 <script src="/static/app.js"></script>

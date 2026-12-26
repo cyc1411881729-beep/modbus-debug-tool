@@ -3,7 +3,7 @@
 一个本地运行的 Modbus 调试工具：既当从站模拟器，又当主站调试客户端。
 网页和接口全部由 **FastAPI** 提供（接口文档在 `/docs`），配置用 **YAML** 保存。
 
-当前版本：2026-12-26-dir-device1
+当前版本：2026-12-26-ui-clean1
 
 ## 安装与运行
 
@@ -67,13 +67,16 @@ modbus-debug-tool/
 
 - **设备列表**：主站和从站统一展示（标注类型），点设备看详情和它自己的日志。
 - **添加设备**：点「添加设备」先选类型——**从站**（模拟设备，被主站连接）或
-  **主站**（连接从站调试）——然后用 **YAML 编辑**：直接改模板、粘贴导出的设备
-  YAML、或导入 `.yaml` 文件。两种设备都支持，示例见 `examples/`。
+  **主站**（连接从站调试）。两种添加方式可切换：**图形填写**（表单填名称、
+  IP/端口/Unit ID/协议/四区数量，不用写 YAML）或 **YAML 导入/编辑**
+  （粘贴或导入 `.yaml` 文件，可带点位/扫描设置）。示例见 `examples/`。
   单个设备可导出 YAML（带 `type: slave|master`），整份配置也可 YAML 导入/导出。
+- **界面布局**：设备列表在最上面，点哪台设备下方就显示它的详情——从站显示
+  点位区，主站卡片下才显示主站调试；没有独立的主站调试大区。
 - **从站模拟**：多个从站（Unit ID、端口、四区点位数量、监听协议），
   协议可选标准 Modbus TCP 或 TCP 转 RTU（RTU over TCP，带 CRC）。
   点位可设只读、自增/自减/随机/翻转/正弦等模拟数据。
-- **主站调试 slaveCard**：线圈 / 离散输入 / 保持寄存器 / 输入寄存器四区扫描，
+- **主站调试（主站卡片下方）**：线圈 / 离散输入 / 保持寄存器 / 输入寄存器四区扫描，
   每区可设起始地址和扫描数量；可设全局轮询间隔，指定点位（监视点位）各自设间隔
   （0 = 跟随全局）。线圈点格子直接写 ON/OFF，保持寄存器点格子改值写入。
   扫描范围、轮询、监视点随主站设备保存，界面选择也保存。
@@ -150,7 +153,7 @@ device:
 - `GET /api/config.yaml` / `GET /api/masters.yaml` 导出整份配置 / 全部主站 YAML
 - `POST /api/import` 导入整份配置（YAML/JSON/CSV）
 - `POST /api/masters-yaml` 批量导入主站连接 YAML（追加/替换）
-- `POST /api/master/scan` slaveCard 扫描一个区域；`POST /api/master/write` 写线圈/保持寄存器
+- `POST /api/master/scan` 主站扫描一个区域；`POST /api/master/write` 写线圈/保持寄存器
 - `POST /api/master` 发送任意功能码；`POST /api/master-test` 测试连接
 - `GET /api/logs?since=0` 增量日志（带 slaveId/masterId 和时间戳，可算时间差）
 - 旧接口 `/api/slave-yaml`、`/api/slaves/{id}.yaml`、`/api/slave-template` 保留兼容

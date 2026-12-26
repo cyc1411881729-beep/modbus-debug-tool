@@ -46,7 +46,7 @@ def master_template_yaml(port=502):
     header = (
         "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
         "# host/port/unit_id 是要连接的从站地址；protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU\n"
-        "# scan 是 slaveCard 四区扫描范围；poll_interval_ms 全局轮询间隔；watch 指定点位各自间隔（0=跟随全局）\n"
+        "# scan 是 四区扫描范围；poll_interval_ms 全局轮询间隔；watch 指定点位各自间隔（0=跟随全局）\n"
     )
     return header + yaml_dump({"device": {
         "type": "master",
@@ -383,11 +383,11 @@ def create_app(manager):
     def api_master_test(req: MasterTestRequest):
         return master_test(req.conn)
 
-    @app.post("/api/master/scan", summary="主站调试 slaveCard：扫描一个区域")
+    @app.post("/api/master/scan", summary="主站调试：扫描一个区域")
     def api_master_scan(req: MasterScanRequest):
         return master_scan(req.conn, req.area, req.start, req.count, poll=req.poll)
 
-    @app.post("/api/master/write", summary="主站调试 slaveCard：写线圈/保持寄存器")
+    @app.post("/api/master/write", summary="主站调试：写线圈/保持寄存器")
     def api_master_write(req: MasterWriteRequest):
         return master_write(req.conn, req.area, req.address, req.value)
 
