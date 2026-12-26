@@ -5,7 +5,7 @@
 <link rel="stylesheet" href="/static/style.css?v=__PROGRAM_VERSION__"></head>
 <body>
 <div class="wrap">
-  <header class="flexwrap">
+  <header class="flexwrap topbar">
     <h1>Modbus 调试工具</h1>
     <span class="version-badge" id="versionBadge" title="程序版本号，每次修改递增">版本 __PROGRAM_VERSION__</span>
     <span style="margin-left:auto" class="flexwrap">
@@ -16,10 +16,10 @@
   </header>
   <p id="notice" class="notice hidden" role="status"></p>
 
-  <section aria-label="设备" style="margin-top:16px">
-    <h2 style="font-size:15px;margin-bottom:8px">设备列表</h2>
+  <section aria-label="设备">
+    <h2 class="section-title">设备列表</h2>
     <div id="slaveTabs" class="flexwrap"></div>
-    <h2 style="font-size:15px;margin:16px 0 0">设备详情</h2>
+    <h2 class="section-title">设备详情</h2>
     <div id="deviceCard" class="card" style="margin-top:8px"><p class="empty">加载中…</p></div>
 
     <section aria-label="点位" class="card" id="pointsSection">

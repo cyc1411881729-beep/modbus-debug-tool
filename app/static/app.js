@@ -89,8 +89,11 @@ function fmtDuration(sec) {
 }
 function pointTimesHtml(entry) {
   entry = entry || {};
-  return '<div class="pc-foot"><div>修改 ' + fmtPointTime(entry.modified) +
-    '</div><div>读取 ' + fmtPointTime(entry.read) + "</div></div>";
+  return '<div class="pc-foot"><span>修改 ' + fmtPointTime(entry.modified) + "</span></div>";
+}
+function readTimeHtml(entry) {
+  entry = entry || {};
+  return '<span class="pc-readtime" title="读取时间">读取 ' + fmtPointTime(entry.read) + "</span>";
 }
 function slavePointTimes(slaveId, area, addr) {
   return S.times[slaveId + ":" + area + ":" + addr] || {};
@@ -293,12 +296,14 @@ function slavePointCardHtml(slave, area, addr, showArea) {
     html += '<div class="pc-value"><button type="button" class="btn" data-action="toggle-bit" data-slave="' +
       esc(slave.id) + '" data-area="' + area + '" data-addr="' + addr + '" aria-label="切换' + AREA[area].label +
       " " + addr + (p && p.name ? " " + esc(p.name) : "") + "，当前 " + (v ? "ON" : "OFF") + '">' +
-      '<span class="led' + (v ? " led-on" : "") + '"></span> ' + (v ? "ON" : "OFF") + "</button></div>";
+      '<span class="led' + (v ? " led-on" : "") + '"></span> ' + (v ? "ON" : "OFF") + "</button>" +
+      readTimeHtml(slavePointTimes(slave.id, area, addr)) + "</div>";
   } else {
     var hex = v.toString(16).toUpperCase();
     while (hex.length < 4) hex = "0" + hex;
     html += '<div class="pc-value"><span class="bigval">' + v + '</span>' +
-      '<span class="mono meta" style="font-size:12px">0x' + hex + "</span></div>" +
+      '<span class="mono meta" style="font-size:12px">0x' + hex + "</span>" +
+      readTimeHtml(slavePointTimes(slave.id, area, addr)) + "</div>" +
       '<form data-form="local-set" data-slave="' + esc(slave.id) + '" data-area="' + area + '" data-addr="' + addr +
       '" class="pc-controls"><input name="v" type="number" min="0" max="65535" value="' + v +
       '" aria-label="本地改值 ' + esc(p && p.name ? p.name : addr) +
@@ -343,7 +348,7 @@ function renderPoints() {
   $("pointsHint").textContent = (AREA[area].bit
     ? "点卡片按钮切换 ON/OFF（本地模拟改值）；带「只读」的点位，主站用 FC05/15 写会被拒绝。"
     : "数值会按行为自动变化；卡片里可直接改值。带「只读」的寄存器，主站用 FC06/16 写会被拒绝。") +
-    "卡片下方是该点位的修改时间（值变化/被写入）和读取时间（最后被主站读到）。";
+    "读取时间显示在状态后面（最后被主站读到），卡片下方是修改时间（值变化/被写入）。";
   var q = S.search.trim();
   var html = "";
   if (q) {
@@ -474,7 +479,8 @@ function masterPointCardHtml(master, area, addr, outside) {
   if (bit) {
     html += '<div class="pc-value"><span class="led' + (got && !got.error && got.value ? " led-on" : "") + '"></span>' +
       '<span class="mono" style="font-weight:700;font-size:18px">' +
-      (got ? (got.error ? "—" : got.value ? "ON" : "OFF") : "未读") + "</span></div>";
+      (got ? (got.error ? "—" : got.value ? "ON" : "OFF") : "未读") + "</span>" +
+      readTimeHtml(masterPointTimes(master, area, addr)) + "</div>";
     if (AREA[area].writable) {
       var curBit = got && !got.error && got.value ? 1 : 0;
       html += '<form data-form="scan-write-coil" data-addr="' + addr + '" class="pc-controls">' +
@@ -492,7 +498,8 @@ function masterPointCardHtml(master, area, addr, outside) {
       (got ? (got.error ? "—" : fmtScaled(got.value, w)) : "未读") + "</span>" +
       (w && w.unit ? '<span class="meta">' + esc(w.unit) + "</span>" : "") +
       (got && !got.error && dec ? '<span class="mono meta" style="font-size:12px">原始 ' + got.value + "</span>" : "") +
-      (hex ? '<span class="mono meta" style="font-size:12px">0x' + hex + "</span>" : "") + "</div>";
+      (hex ? '<span class="mono meta" style="font-size:12px">0x' + hex + "</span>" : "") +
+      readTimeHtml(masterPointTimes(master, area, addr)) + "</div>";
     if (AREA[area].writable) {
       html += '<form data-form="scan-write-holding" data-addr="' + addr + '" data-decimals="' + dec + '" class="pc-controls">' +
         '<input name="wv" type="number" step="' + (dec ? Math.pow(10, -dec) : 1) + '" value="' +
@@ -576,8 +583,8 @@ function renderMaster() {
       ? '<span class="meta" style="font-size:12px;padding-bottom:8px">' + esc(res.atText || "") + " 读到 " + res.values.length + " 点</span>"
       : "") +
     '</div><p class="desc">' + (AREA[area].writable
-      ? "卡片显示名称（参考地址）、值和单位；点「编辑」设置该点位的名称/小数点/单位/轮询间隔。输入框点「修改」后等设备回复，回复正常才改变状态，异常会在卡片内提示。卡片下方是下一次轮询倒计时和修改/读取时间。"
-      : "只读区：卡片显示名称（参考地址）和值；点「编辑」设置名称/小数点/单位/轮询间隔。卡片下方是下一次轮询倒计时和修改/读取时间。") + "</p>";
+      ? "卡片显示名称（参考地址）、值和单位；点「编辑」设置该点位的名称/小数点/单位/轮询间隔。输入框点「修改」后等设备回复，回复正常才改变状态，异常会在卡片内提示。读取时间在状态后面，卡片下方是下一次轮询倒计时和修改时间。"
+      : "只读区：卡片显示名称（参考地址）和值；点「编辑」设置名称/小数点/单位/轮询间隔。读取时间在状态后面，卡片下方是下一次轮询倒计时和修改时间。") + "</p>";
   if (res && res.error) html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
   var cardAddrs = [];
   for (var i = 0; i < range.count; i++) cardAddrs.push({addr: range.start + i, outside: false});
