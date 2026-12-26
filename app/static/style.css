@@ -48,6 +48,14 @@ button,select,input:not([type=checkbox],[type=radio]){min-height:36px}
 .point-card .pc-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .point-card .pc-foot{margin-top:auto;border-top:1px solid var(--border);padding-top:6px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--dim);line-height:1.6}
 .point-card .point-name{width:100%}
+.point-card .pc-title{font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.point-card .pc-edit{margin-left:auto;flex:none;background:none;border:0;color:var(--dim);text-decoration:underline;cursor:pointer;font-size:12px;padding:4px 8px;min-height:28px}
+.point-card .pc-feedback{margin:0;font-size:13px;font-weight:700;line-height:1.5;word-break:break-all}
+.point-card .pc-feedback-pending{color:var(--amber)}
+.point-card .pc-feedback-ok{color:var(--accent)}
+.point-card .pc-feedback-error{color:var(--red)}
+.point-card .pc-poll{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--dim)}
+.point-card .pc-poll .pc-read{margin-left:auto;padding:4px 10px;font-size:13px;min-height:28px}
 .bit-main{display:block;width:100%;text-align:left;background:none;border:0;padding:0;cursor:pointer;color:var(--text)}
 .point-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 0;border-bottom:1px solid var(--border)}
 .point-row:last-child{border-bottom:0}
