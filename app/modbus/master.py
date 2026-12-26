@@ -205,6 +205,7 @@ class _LongConn:
         self.dropped = 0
         self.last_error = ""
         self.closed = False
+        self.manual_off = False  # 用户手动断开：不自动重连，等点「连接」
         self.master_ids = set()
         self._reconnecting = False
         self._discard_log_at = 0.0
@@ -306,6 +307,8 @@ class _LongConn:
         """调用方须持 lock。force=True（手动操作）不等退避立即试。"""
         if self.sock is not None:
             return
+        if self.manual_off:
+            raise ConnectionError("长连接已手动断开，点设备详情里的「连接」重新连接")
         if not force and time.monotonic() < self.next_retry:
             wait = max(1, int(round(self.next_retry - time.monotonic())))
             raise ConnectionError("长连接断开重连中（%s），约 %ds 后自动重连"
@@ -326,26 +329,18 @@ class _LongConn:
             self.state = "disconnected"
 
     def log_discard(self, reason, frame, conn=None):
-        """丢弃不匹配帧记日志（限流：每秒最多一条，其余合并计数）。"""
+        """丢弃不匹配帧立即记日志（收到消息就打印，不限流合并）。"""
         self.dropped += 1
-        now = time.monotonic()
-        if now - self._discard_log_at < 1.0:
-            self._discard_suppressed += 1
-            return
-        extra = ""
-        if self._discard_suppressed:
-            extra = "（期间另丢弃 %d 帧）" % self._discard_suppressed
-            self._discard_suppressed = 0
-        self._discard_log_at = now
         who = conn or self.conn
-        log("frame", "主站 %s（Unit %d）丢弃不匹配数据：%s%s（连接保持，继续等待匹配响应）"
-            % (who["name"], who["unitId"], reason, extra), hexs(frame), **_log_scope(who))
+        log("frame", "主站 %s（Unit %d）收到并丢弃不匹配数据：%s（连接保持，继续等待匹配响应）"
+            % (who["name"], who["unitId"], reason), hexs(frame), **_log_scope(who))
 
     def status(self):
         return {"state": self.state, "host": self.conn["host"],
                 "port": self.conn["port"],
                 "protocol": self.conn["protocol"],
                 "connectCount": self.connect_count, "dropped": self.dropped,
+                "manualOff": self.manual_off,
                 "lastError": self.last_error}
 
 
@@ -584,10 +579,10 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
             result["text"] = text
             result["error"] = is_error
             result["values"] = values
-            if is_error or not poll:
-                log(["error", "frame"] if is_error else ["frame"],
-                    "%s 响应 %s FC%02d：%s" % (label, conn["name"], fc, text),
-                    hexs(resp_frame), **scope)
+            # 收到消息就打印：轮询响应也立即记日志，不等下一周期
+            log(["error", "frame"] if is_error else ["frame"],
+                "%s 收到响应 %s FC%02d：%s" % (label, conn["name"], fc, text),
+                hexs(resp_frame), **scope)
             return result
         except (socket.timeout, TimeoutError):
             result["text"] = ("超时：%ss 内没收到匹配响应（不匹配的广播数据已丢弃；"
@@ -658,3 +653,30 @@ def master_write(raw_conn, area, address, value):
         raise ValueError("寄存器值要在 0~65535")
     pdu = struct.pack(">BHH", 6, address, v)
     return master_transact(raw_conn, 6, address, pdu, "主站写入")
+
+
+def master_connection(raw_conn, action):
+    """手动断开/连接主站长连接（同 IP:端口共享连接的设备一起受影响）。"""
+    conn = sanitize_conn(raw_conn)
+    entry = _pool_entry(conn)
+    with entry.lock:
+        entry.update(conn)
+        if action == "disconnect":
+            entry.manual_off = True
+            entry._close_locked("用户手动断开")
+            entry.state = "disconnected"
+            log("conn", "主站 %s 长连接已手动断开 %s:%d（点「连接」恢复，自动重连已停）"
+                % (conn["name"], conn["host"], conn["port"]), **_log_scope(conn))
+            return {"ok": True, "connState": entry.state,
+                    "text": "已断开与 %s:%d 的长连接。" % (conn["host"], conn["port"])}
+        if action == "connect":
+            entry.manual_off = False
+            try:
+                entry.ensure_connected(force=True)
+            except ConnectionError as e:
+                return {"ok": False, "connState": entry.state, "text": str(e)}
+            log("conn", "主站 %s 已手动连接 %s:%d（长连接保持）"
+                % (conn["name"], conn["host"], conn["port"]), **_log_scope(conn))
+            return {"ok": True, "connState": entry.state,
+                    "text": "已连接 %s:%d，长连接保持。" % (conn["host"], conn["port"])}
+    raise ValueError("action 只能是 connect 或 disconnect")

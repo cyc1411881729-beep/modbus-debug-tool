@@ -14,7 +14,8 @@ var S = {
   logs: [], logSince: 0, logScope: {kind: "all", id: ""}, logFilter: "all",
   logScroll: true, showDelta: true,
   fc: 3, masterAddr: "0", masterValue: "10", masterResult: null,
-  scanResults: {}, watchValues: {}, polling: false, writeTarget: null,
+  scanResults: {}, watchValues: {}, pointValues: {}, polling: false, writeTarget: null,
+  pausedSlaves: [], masterPage: 0, fcOpen: false,
   batchOpen: false, confirmImport: false, confirmReset: false, codeShown: false,
   uiInit: false, saveTimer: null, cfgDirty: false
 };
@@ -28,7 +29,7 @@ function esc(s) {
 function uid() { return Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4); }
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
 function refAddr(area, addr) { var r = String(AREA[area].ref + addr); while (r.length < 5) r = "0" + r; return r; }
-function protocolLabel(p) { return p === "rtu" ? "TCP 转 RTU（RTU over TCP）" : "标准 Modbus TCP"; }
+function protocolLabel(p) { return p === "both" ? "TCP+RTU 双协议（自动识别）" : p === "rtu" ? "TCP 转 RTU（RTU over TCP）" : "标准 Modbus TCP"; }
 function areaCount(slave, area) { return slave[AREA[area].countKey]; }
 function behaviorLabel(b) {
   if (!b || b.kind === "static") return "";
@@ -144,8 +145,6 @@ function localSet(slaveId, area, addr, value) {
     .catch(function (e) { setNotice("改值失败：" + e.message); });
 }
 function renderControl() {
-  $("btnPause").textContent = S.running ? "⏸ 暂停模拟" : "▶ 继续模拟";
-  $("btnPause").className = S.running ? "btn" : "btn-primary";
   $("saveStatus").textContent = S.cfg
     ? "配置已保存到 " + (S.configFile.split("/").pop() || "modbus_config.yaml") + " · " + S.webEngine
     : "加载中…";
@@ -153,10 +152,7 @@ function renderControl() {
   $("versionBadge").textContent = "版本 " + (S.version || "–");
   $("webEngine").textContent = S.webEngine || "FastAPI";
   $("configPath").textContent = S.configFile || "–";
-  $("stepConfigPath").textContent = S.configFile || "modbus_config.yaml";
   if (S.logFile) $("logFileName").textContent = S.logFile.split("/").pop();
-  var wp = $("webPortInput");
-  if (document.activeElement !== wp && S.cfg) wp.value = S.cfg.webPort;
 }
 function renderSlaveTabs() {
   var slave = curSlave();
@@ -167,7 +163,7 @@ function renderSlaveTabs() {
     html += '<button type="button" class="' + (active ? "btn-active" : "btn") +
       '" aria-pressed="' + active + '" data-action="select-slave" data-id="' + esc(s.id) + '">' +
       "从站 · " + esc(s.name) + ' <span class="mono" style="font-size:12px;opacity:.8">U' + s.unitId + " :" + s.port +
-      (s.protocol === "rtu" ? " RTU" : "") + "</span></button>";
+      (s.protocol === "rtu" ? " RTU" : s.protocol === "both" ? " TCP+RTU" : "") + "</span></button>";
   });
   S.cfg.masters.forEach(function (m) {
     var active = S.deviceKind === "master" && master && m.id === master.id;
@@ -193,6 +189,8 @@ function renderSlaveCard() {
       '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 轮询 " + m.pollIntervalMs + "ms</span>" +
       connBadgeHtml(m) +
       '<span style="margin-left:auto" class="flexwrap">' +
+      '<button type="button" class="btn" data-action="master-disconnect">断开连接</button>' +
+      '<button type="button" class="btn" data-action="master-connect">连接</button>' +
       '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '">导出 YAML</button>' +
       '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>' +
       '<div class="area-grid">' + AREAS.map(function (a) {
@@ -208,10 +206,13 @@ function renderSlaveCard() {
   var slave = curSlave();
   if (!slave) { $("deviceCard").innerHTML = '<p class="empty">还没有从站。</p>'; return; }
   var html = '<div class="flexwrap" style="gap:8px 16px">' +
-    '<span style="font-weight:700"><span class="led' + (S.running ? " led-on" : "") + '"></span> ' + esc(slave.name) + "</span>" +
+    '<span style="font-weight:700"><span class="led' + (S.running && S.pausedSlaves.indexOf(slave.id) < 0 ? " led-on" : "") + '"></span> ' + esc(slave.name) + "</span>" +
     '<span class="mono" style="font-size:14px">Unit ID ' + slave.unitId + " · TCP 端口 " + slave.port + "</span>" +
     '<span class="meta">' + protocolLabel(slave.protocol) + " · 主站连接：电脑的局域网 IP : " + slave.port + "，站号填 " + slave.unitId + "</span>" +
     '<span style="margin-left:auto" class="flexwrap">' +
+    '<button type="button" class="' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "btn-primary" : "btn") +
+    '" data-action="pause-slave">' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "▶ 继续模拟" : "⏸ 暂停模拟") + "</button>" +
+    '<button type="button" class="btn" data-action="reset-values">重置数值</button>' +
     '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '">导出 YAML</button>' +
     '<button type="button" class="btn" data-action="edit-slave">编辑设备</button></span></div>';
   if (slave.port < 1024) {
@@ -249,7 +250,8 @@ function slavePointCardHtml(slave, area, addr, showArea) {
     '" aria-label="编辑' + AREA[area].label + " " + addr +
     '" style="margin-left:auto;background:none;border:0;color:var(--dim);text-decoration:underline;cursor:pointer;font-size:12px;padding:4px 8px">' +
     (p ? "编辑" : "定义") + "</button></div>" +
-    '<div class="pc-name">' + esc(p && p.name ? p.name : "未定义") + "</div>";
+    '<div class="pc-name">' + esc(p && p.name ? p.name : "未定义") +
+    ' <span class="pc-ref">（' + addr + '）</span></div>';
   if (bit) {
     html += '<div class="pc-value"><button type="button" class="btn" data-action="toggle-bit" data-slave="' +
       esc(slave.id) + '" data-area="' + area + '" data-addr="' + addr + '" aria-label="切换' + AREA[area].label +
@@ -276,14 +278,20 @@ function pointCardHtml(p, showArea) {
   S.cfg.slaves.forEach(function (x) { if (x.id === p.slaveId) slave = x; });
   return slave ? slavePointCardHtml(slave, p.area, p.address, showArea) : "";
 }
-function pagerHtml(count, pageSize) {
-  var start = S.rangeStart;
+function pagerHtml(count, pageSize, kind) {
+  var pages = Math.max(1, Math.ceil(count / pageSize));
+  var page = kind === "master" ? S.masterPage : Math.floor(S.rangeStart / pageSize);
+  if (page >= pages) page = pages - 1;
+  var opts = "";
+  for (var i = 0; i < pages; i++) {
+    opts += '<option value="' + i + '"' + (i === page ? " selected" : "") + ">第 " + (i + 1) + " 页</option>";
+  }
   return '<div class="flexwrap" style="margin-top:12px">' +
-    '<button type="button" class="btn" data-action="page-prev" data-size="' + pageSize + '"' + (start === 0 ? " disabled" : "") + ">← 上一页</button>" +
-    '<span class="mono meta">' + start + " ~ " + Math.min(count - 1, start + pageSize - 1) + " / 共 " + count + "</span>" +
-    '<button type="button" class="btn" data-action="page-next" data-size="' + pageSize + '"' + (start + pageSize >= count ? " disabled" : "") + ">下一页 →</button>" +
-    '<form data-form="page-jump" class="flexwrap" style="gap:4px"><input name="jump" type="number" min="0" max="' + (count - 1) +
-    '" aria-label="跳转到地址" placeholder="跳到地址" class="small-input"><button type="submit" class="btn">跳转</button></form></div>';
+    '<button type="button" class="btn" data-action="page-prev" data-kind="' + kind + '"' + (page === 0 ? " disabled" : "") + ">← 上一页</button>" +
+    '<label class="meta">快速选择 <select class="small-input" style="width:auto" aria-label="快速选择第几页（每页 10 个点位）" ' +
+    'data-setting="page-select" data-kind="' + kind + '">' + opts + "</select></label>" +
+    '<span class="mono meta">第 ' + (page + 1) + " / " + pages + " 页 · 每页 " + pageSize + " 点 · 共 " + count + "</span>" +
+    '<button type="button" class="btn" data-action="page-next" data-kind="' + kind + '"' + (page >= pages - 1 ? " disabled" : "") + ">下一页 →</button></div>";
 }
 function renderPoints() {
   if (S.deviceKind === "master") return;
@@ -317,7 +325,7 @@ function renderPoints() {
     renderBatch();
     return;
   }
-  var pageSize = AREA[area].bit ? (count <= 48 ? Math.max(count, 1) : 24) : 20;
+  var pageSize = 10;
   if (S.rangeStart >= count && count > 0) S.rangeStart = 0;
   var addrs = [];
   for (var i = 0; i < pageSize; i++) if (S.rangeStart + i < count) addrs.push(S.rangeStart + i);
@@ -327,7 +335,7 @@ function renderPoints() {
     html += '<div class="point-grid">';
     addrs.forEach(function (addr) { html += slavePointCardHtml(slave, area, addr, false); });
     html += "</div>";
-    if (count > pageSize) html += pagerHtml(count, pageSize);
+    if (count > pageSize) html += pagerHtml(count, pageSize, "slave");
   }
   $("pointsBody").innerHTML = html;
   renderBatch();
@@ -375,6 +383,8 @@ function connBadgeHtml(master) {
   return '<span class="conn-badge">长连接 · 已断开</span>';
 }
 function masterPointValue(master, area, addr) {
+  var pv = S.pointValues[area + ":" + addr];
+  if (pv) return pv;
   var res = S.scanResults[area];
   if (res && !res.error && addr >= res.start && addr < res.start + res.values.length) {
     return {value: res.values[addr - res.start]};
@@ -500,14 +510,21 @@ function renderMaster() {
       ? "下方每张卡片可单独命名、设小数点/单位、设定/写入（写入按小数点换算回原始值）；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。卡片下方是修改时间（成功写入）和读取时间（成功读到）。"
       : "只读区：下方每张卡片可单独命名；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。卡片下方是修改/读取时间。") + "</p>";
   if (res && res.error) html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
-  html += '<div class="point-grid">';
-  for (var i = 0; i < range.count; i++) html += masterPointCardHtml(master, area, range.start + i, false);
+  var cardAddrs = [];
+  for (var i = 0; i < range.count; i++) cardAddrs.push({addr: range.start + i, outside: false});
   master.watch.forEach(function (w) {
     if (w.area === area && (w.address < range.start || w.address >= range.start + range.count)) {
-      html += masterPointCardHtml(master, area, w.address, true);
+      cardAddrs.push({addr: w.address, outside: true});
     }
   });
-  html += "</div>" +
+  var mPageSize = 10;
+  var mPages = Math.max(1, Math.ceil(cardAddrs.length / mPageSize));
+  if (S.masterPage >= mPages) S.masterPage = mPages - 1;
+  if (S.masterPage < 0) S.masterPage = 0;
+  html += '<div class="point-grid">';
+  cardAddrs.slice(S.masterPage * mPageSize, S.masterPage * mPageSize + mPageSize)
+    .forEach(function (c) { html += masterPointCardHtml(master, area, c.addr, c.outside); });
+  html += "</div>" + (cardAddrs.length > mPageSize ? pagerHtml(cardAddrs.length, mPageSize, "master") : "") +
     '<form data-form="watch-add" class="form-grid" style="grid-template-columns:repeat(2,1fr)">' +
     '<input type="hidden" name="warea" value="' + area + '">' +
     '<label><span class="label">添加监视点位地址（' + AREA[area].label + '）</span>' +
@@ -523,7 +540,8 @@ function renderMaster() {
   var isRead = S.fc <= 4;
   var isMulti = S.fc === 15 || S.fc === 16;
   var valueLabel = isRead ? "读取数量" : S.fc === 5 ? "值（1=ON，0=OFF）" : isMulti ? "值列表（逗号分开）" : "写入值";
-  html += '<details style="margin-top:16px"><summary style="cursor:pointer;font-weight:700">手动发送功能码</summary>' +
+  html += '<details id="fcDetails" style="margin-top:16px"' + (S.fcOpen ? " open" : "") +
+    '><summary style="cursor:pointer;font-weight:700" data-action="toggle-fc">手动发送功能码</summary>' +
     '<form data-form="master-exec" class="form-grid">' +
     '<label><span class="label">功能码</span><select id="fcSelect" class="input" aria-label="功能码">' +
     fcOptions.map(function (o) {
@@ -570,8 +588,9 @@ function scanArea(area, fromPoll) {
         error: data.error ? data.text : "", atText: nowText()
       };
       if (!data.error) {
-        (data.values || []).forEach(function (_v, i) {
+        (data.values || []).forEach(function (v, i) {
           markMasterPointTime(master, area, range.start + i, "read");
+          S.pointValues[area + ":" + (range.start + i)] = {value: v};
         });
       }
       if (!fromPoll) {
@@ -598,6 +617,8 @@ function readWatch(w, fromPoll) {
       S.watchValues[w.id] = data.error
         ? {error: data.text || "读取失败"}
         : {value: data.values && data.values.length ? data.values[0] : 0};
+      // 单独读取结果按 区域:地址 存，卡片直接取（不依赖监视设定/扫描范围）
+      S.pointValues[w.area + ":" + w.address] = S.watchValues[w.id];
       if (!data.error) {
         markMasterPointTime(master, w.area, w.address, "read");
         var res = S.scanResults[w.area];
@@ -611,7 +632,10 @@ function readWatch(w, fromPoll) {
         S.masterResult = {req: data.requestHex || "—", resp: data.responseHex || "—", text: data.text, error: data.error};
       }
     })
-    .catch(function (e) { S.watchValues[w.id] = {error: e.message}; })
+    .catch(function (e) {
+      S.watchValues[w.id] = {error: e.message};
+      S.pointValues[w.area + ":" + w.address] = S.watchValues[w.id];
+    })
     .then(function () {
       pollInFlight[key] = false;
       renderMaster();
@@ -891,6 +915,8 @@ function deviceFormHtml(ed) {
   html += '<label class="span2"><span class="label">协议</span><select name="protocol" class="input" aria-label="协议">' +
     '<option value="tcp"' + (f.protocol === "tcp" ? " selected" : "") + ">标准 Modbus TCP</option>" +
     '<option value="rtu"' + (f.protocol === "rtu" ? " selected" : "") + ">TCP 转 RTU（RTU over TCP，带 CRC）</option>" +
+    (isMaster ? "" : '<option value="both"' + (f.protocol === "both" ? " selected" : "") +
+      ">同时支持 TCP 和 RTU（同一端口自动识别）</option>") +
     "</select></label></div></form>" +
     '<p class="desc">' + (isMaster
       ? "保存后选中这台主站，下方就会出现主站调试（扫描/轮询/写入）。扫描范围和监视点位在调试区里改。"
@@ -996,7 +1022,7 @@ function saveDeviceForm() {
     if (!foundM) next.masters.push(master);
     S.deviceKind = "master"; S.masterId = deviceId;
     S.logScope = {kind: "master", id: deviceId};
-    S.scanResults = {}; S.watchValues = {}; S.writeTarget = null;
+    S.scanResults = {}; S.watchValues = {}; S.pointValues = {}; S.writeTarget = null; S.masterPage = 0;
   } else {
     var counts = {};
     var keys = ["coilCount", "discreteCount", "holdingCount", "inputCount"];
@@ -1008,7 +1034,7 @@ function saveDeviceForm() {
     var oldS = ed.device;
     deviceId = oldS ? oldS.id : uid();
     var slave = {id: deviceId, name: name, unitId: unitId, port: port,
-      protocol: f.protocol === "rtu" ? "rtu" : "tcp",
+      protocol: ["rtu", "both"].indexOf(f.protocol) >= 0 ? f.protocol : "tcp",
       coilCount: counts.coilCount, discreteCount: counts.discreteCount,
       holdingCount: counts.holdingCount, inputCount: counts.inputCount};
     var foundS = false;
@@ -1160,7 +1186,7 @@ document.addEventListener("click", function (ev) {
     S.deviceKind = "master";
     S.masterId = btn.getAttribute("data-id");
     S.logScope = {kind: "master", id: S.masterId};
-    S.scanResults = {}; S.watchValues = {}; S.writeTarget = null;
+    S.scanResults = {}; S.watchValues = {}; S.pointValues = {}; S.writeTarget = null; S.masterPage = 0;
     persistUi();
     renderAll();
   } else if (action === "export-device") {
@@ -1170,6 +1196,7 @@ document.addEventListener("click", function (ev) {
   } else if (action === "select-area") {
     S.area = btn.getAttribute("data-area");
     S.rangeStart = 0;
+    S.masterPage = 0;
     S.search = "";
     $("search").value = "";
     persistUi();
@@ -1180,11 +1207,34 @@ document.addEventListener("click", function (ev) {
   } else if (action === "edit-point") {
     openPointEditor(btn.getAttribute("data-area"), Number(btn.getAttribute("data-addr")));
   } else if (action === "page-prev") {
-    S.rangeStart = Math.max(0, S.rangeStart - Number(btn.getAttribute("data-size")));
-    renderPoints();
+    if (btn.getAttribute("data-kind") === "master") { S.masterPage = Math.max(0, S.masterPage - 1); renderMaster(); }
+    else { S.rangeStart = Math.max(0, S.rangeStart - 10); renderPoints(); }
   } else if (action === "page-next") {
-    S.rangeStart += Number(btn.getAttribute("data-size"));
-    renderPoints();
+    if (btn.getAttribute("data-kind") === "master") { S.masterPage += 1; renderMaster(); }
+    else { S.rangeStart += 10; renderPoints(); }
+  } else if (action === "pause-slave") {
+    var paused = S.pausedSlaves.indexOf(slave.id) >= 0;
+    api("/api/pause", {running: paused, slaveId: slave.id}).then(function (data) {
+      S.pausedSlaves = data.pausedSlaves || [];
+      setNotice("从站「" + slave.name + "」模拟已" + (paused ? "继续" : "暂停") + "（仍在监听）。");
+      renderAll();
+      pollLogs();
+    }).catch(function (e) { setNotice("操作失败：" + e.message); });
+  } else if (action === "reset-values") {
+    api("/api/reset-values", {}).then(function () {
+      setNotice("数值已重置为各点位的初始值。");
+      refreshState();
+      pollLogs();
+    }).catch(function (e) { setNotice("重置失败：" + e.message); });
+  } else if (action === "master-disconnect" || action === "master-connect") {
+    var connAction = action === "master-connect" ? "connect" : "disconnect";
+    api("/api/master/connection", {conn: master, action: connAction}).then(function (data) {
+      setNotice(data.text || "");
+      refreshState();
+      pollLogs();
+    }).catch(function (e) { setNotice("操作失败：" + e.message); });
+  } else if (action === "toggle-fc") {
+    S.fcOpen = !S.fcOpen;
   } else if (action === "batch-open") {
     S.batchOpen = true;
     renderBatch();
@@ -1267,6 +1317,56 @@ document.addEventListener("click", function (ev) {
       S.logScope = {kind: "all", id: ""};
     }
     renderLogs();
+  } else if (action === "do-import-all") {
+    var edImp = S.editor;
+    var impText = $("importAllText") ? $("importAllText").value : edImp.text;
+    if (!impText.trim()) { edImp.error = "内容是空的，先粘贴或选择文件。"; edImp.text = impText; renderImportAll(); return; }
+    if (!edImp.confirm) {
+      edImp.confirm = true; edImp.text = impText; edImp.error = "";
+      renderImportAll();
+      setNotice("导入会替换当前全部从站、点位和主站连接。再点一次确认。");
+      return;
+    }
+    api("/api/import", {text: impText}).then(function (data) {
+      applyServerConfig(data.config, data.warnings);
+      S.slaveId = S.cfg.ui.slaveId;
+      S.masterId = S.cfg.ui.masterId;
+      S.area = S.cfg.ui.area;
+      S.deviceKind = "slave";
+      S.logScope = {kind: "all", id: ""};
+      S.scanResults = {}; S.watchValues = {}; S.pointValues = {}; S.masterPage = 0; S.rangeStart = 0;
+      closeEditor();
+      setNotice("导入完成：" + S.cfg.slaves.length + " 个从站、" + S.cfg.points.length + " 个点位、" + S.cfg.masters.length + " 个主站连接。");
+      renderAll();
+      refreshState();
+      pollLogs();
+    }).catch(function (e) {
+      edImp.error = "导入失败：" + e.message; edImp.text = impText; edImp.confirm = false;
+      renderImportAll();
+    });
+  } else if (action === "reset-example") {
+    var edReset = S.editor;
+    if (!edReset.confirmReset) {
+      edReset.confirmReset = true;
+      if ($("importAllText")) edReset.text = $("importAllText").value;
+      renderImportAll();
+      setNotice("恢复示例会清掉当前保存的配置，再点一次确认。先导出可以留底。");
+      return;
+    }
+    api("/api/reset", {}).then(function (data) {
+      applyServerConfig(data.config, data.warnings);
+      S.slaveId = S.cfg.ui.slaveId;
+      S.masterId = S.cfg.ui.masterId;
+      S.area = S.cfg.ui.area;
+      S.deviceKind = "slave";
+      S.logScope = {kind: "all", id: ""};
+      S.scanResults = {}; S.watchValues = {}; S.pointValues = {};
+      closeEditor();
+      setNotice("已恢复示例配置。");
+      renderAll();
+      refreshState();
+      pollLogs();
+    }).catch(function (e) { setNotice("恢复示例失败：" + e.message); });
   } else if (action === "close-editor") {
     closeEditor();
   } else if (action === "delete-point") {
@@ -1354,6 +1454,10 @@ document.addEventListener("change", function (ev) {
     renderPointEditor();
   } else if (el.id === "masterProtocol" && S.editor) {
     S.editor.protocol = el.value;
+  } else if (el.getAttribute && el.getAttribute("data-setting") === "page-select") {
+    var pageNo = Number(el.value) || 0;
+    if (el.getAttribute("data-kind") === "master") { S.masterPage = pageNo; renderMaster(); }
+    else { S.rangeStart = pageNo * 10; renderPoints(); }
   } else if (el.getAttribute && el.getAttribute("data-setting")) {
     var master = curMaster();
     if (!master) return;
@@ -1466,6 +1570,9 @@ document.addEventListener("submit", function (ev) {
     saveConfig(next, "批量添加完成：新增 " + added + " 个" + AREA[area].label + "点位" +
       (n - added ? "，跳过已存在的 " + (n - added) + " 个" : "") + "。");
   } else if (kind === "master-exec") {
+    S.fcOpen = false;
+    var fcDetails = $("fcDetails");
+    if (fcDetails) fcDetails.removeAttribute("open");
     api("/api/master", {conn: master, fc: S.fc, address: Number(fd.addr), value: String(fd.value || "")})
       .then(function (data) {
         S.masterResult = {req: data.requestHex || "—", resp: data.responseHex || "—", text: data.text, error: data.error};
@@ -1598,20 +1705,6 @@ document.addEventListener("submit", function (ev) {
     saveConfig(nextM, existsM ? "连接已保存。" : "已添加连接「" + mname + "」。");
   }
 });
-$("btnPause").addEventListener("click", function () {
-  api("/api/pause", {running: !S.running}).then(function (data) {
-    S.running = data.running;
-    renderAll();
-    pollLogs();
-  }).catch(function (e) { setNotice("操作失败：" + e.message); });
-});
-$("btnResetValues").addEventListener("click", function () {
-  api("/api/reset-values", {}).then(function () {
-    setNotice("数值已重置为各点位的初始值。");
-    refreshState();
-    pollLogs();
-  }).catch(function (e) { setNotice("重置失败：" + e.message); });
-});
 $("btnAddPoint").addEventListener("click", function () {
   var slave = curSlave();
   if (slave) openPointEditor(S.area, firstFree(slave, S.area));
@@ -1645,82 +1738,66 @@ $("btnLogExport").addEventListener("click", function () {
   else if (S.logScope.kind === "master") url += "?master_id=" + encodeURIComponent(S.logScope.id);
   downloadUrl(url);
 });
-$("webPortForm").addEventListener("submit", function (ev) {
-  ev.preventDefault();
-  var v = Number(formData(ev.target).webPort);
-  if (!Number.isInteger(v) || v < 1 || v > 65535) { setNotice("网页端口要在 1~65535。"); return; }
-  var next = clone(S.cfg);
-  next.webPort = v;
-  saveConfig(next, "网页端口已设为 " + v + "，重启程序后生效（当前页面端口不变）。");
-});
-$("importFile").addEventListener("change", function (ev) {
-  var file = ev.target.files && ev.target.files[0];
-  if (!file) return;
-  file.text().then(function (text) {
-    $("importText").value = text;
-    S.confirmImport = false;
-    $("btnImport").textContent = "导入";
-    setNotice("已读入文件「" + file.name + "」，确认无误后点下面的导入按钮。");
+function openImportAll() {
+  S.editor = {type: "import-all", text: "", error: "", confirm: false, confirmReset: false};
+  renderImportAll();
+}
+function renderImportAll() {
+  var ed = S.editor;
+  var html = '<p class="desc">导入整份配置（所有主从站及点位），会替换当前配置。支持 YAML（推荐）、旧 JSON，或点位 CSV。' +
+    '配置保存在 <code>' + esc(S.configFile || "modbus_config.yaml") + '</code>，接口文档在 <code>/docs</code>。</p>' +
+    '<div class="flexwrap" style="margin-top:8px">' +
+    '<label class="btn" style="cursor:pointer">选择 YAML / JSON / CSV 文件' +
+    '<input type="file" id="importAllFile" accept=".yaml,.yml,.json,.csv,.txt" aria-label="选择要导入的配置文件" class="hidden"></label></div>' +
+    '<textarea id="importAllText" class="import-text" aria-label="粘贴要导入的整份配置" spellcheck="false" ' +
+    'placeholder="slaves:&#10;  - name: 1号从站&#10;    unit_id: 1&#10;    port: 502&#10;    counts: {coil: 24, discrete: 16, holding: 1000, input: 100}">' +
+    esc(ed.text) + "</textarea>" +
+    (ed.error ? '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>" : "") +
+    '<div class="flexwrap" style="margin-top:12px">' +
+    '<button type="button" class="btn-primary" data-action="do-import-all">' +
+    (ed.confirm ? "确认替换当前配置" : "导入") + "</button>" +
+    '<button type="button" class="btn" data-action="close-editor">取消</button>' +
+    '<button type="button" class="btn-danger" style="margin-left:auto" data-action="reset-example">' +
+    (ed.confirmReset ? "确认恢复示例" : "恢复示例配置") + "</button></div>" +
+    '<form id="webPortForm" class="webport-form">' +
+    '<label><span class="label">网页端口（重启程序后生效）</span>' +
+    '<input name="webPort" type="number" min="1" max="65535" value="' + (S.cfg ? S.cfg.webPort : 8080) +
+    '" class="input webport-input"></label>' +
+    '<button type="submit" class="btn">保存端口</button></form>';
+  $("modalRoot").innerHTML = modalHtml("导入整份配置", html, true);
+  var fileInput = $("importAllFile");
+  if (fileInput) {
+    fileInput.addEventListener("change", function (ev) {
+      var file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      file.text().then(function (text) {
+        ed.text = text; ed.confirm = false; ed.error = "";
+        renderImportAll();
+        setNotice("已读入文件「" + file.name + "」，确认无误后点导入。");
+      });
+    });
+  }
+  var textEl = $("importAllText");
+  if (textEl) textEl.addEventListener("input", function () {
+    ed.text = textEl.value;
+    if (ed.confirm) { ed.confirm = false; renderImportAll(); }
   });
+  var wpForm = $("webPortForm");
+  if (wpForm) wpForm.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var v = Number(formData(ev.target).webPort);
+    if (!Number.isInteger(v) || v < 1 || v > 65535) { setNotice("网页端口要在 1~65535。"); return; }
+    var next = clone(S.cfg);
+    next.webPort = v;
+    closeEditor();
+    saveConfig(next, "网页端口已设为 " + v + "，重启程序后生效（当前页面端口不变）。");
+  });
+}
+$("btnExportAll").addEventListener("click", function () {
+  downloadUrl("/api/config.yaml");
+  setNotice("已导出整份配置 YAML（所有主从站及点位）。");
 });
-$("importText").addEventListener("input", function () {
-  S.confirmImport = false;
-  $("btnImport").textContent = "导入";
-});
-$("btnImport").addEventListener("click", function () {
-  var text = $("importText").value;
-  if (!text.trim()) { setNotice("内容是空的，先粘贴或选择文件。"); return; }
-  if (!S.confirmImport) {
-    S.confirmImport = true;
-    $("btnImport").textContent = "确认替换当前配置";
-    setNotice("导入会替换当前全部从站、点位和主站连接。再点一次确认。");
-    return;
-  }
-  S.confirmImport = false;
-  $("btnImport").textContent = "导入";
-  api("/api/import", {text: text}).then(function (data) {
-    applyServerConfig(data.config, data.warnings);
-    S.slaveId = S.cfg.ui.slaveId;
-    S.masterId = S.cfg.ui.masterId;
-    S.area = S.cfg.ui.area;
-    S.logScope = {kind: "all", id: ""};
-    S.scanResults = {};
-    S.watchValues = {};
-    setNotice("导入完成：" + S.cfg.slaves.length + " 个从站、" + S.cfg.points.length + " 个点位、" + S.cfg.masters.length + " 个主站连接。");
-    renderAll();
-    refreshState();
-    pollLogs();
-  }).catch(function (e) { setNotice("导入失败：" + e.message); });
-});
-$("btnResetExample").addEventListener("click", function () {
-  if (!S.confirmReset) {
-    S.confirmReset = true;
-    $("btnResetExample").textContent = "确认恢复示例";
-    setNotice("恢复示例会清掉当前保存的配置，再点一次确认。先导出 YAML 可以留底。");
-    return;
-  }
-  S.confirmReset = false;
-  $("btnResetExample").textContent = "恢复示例配置";
-  api("/api/reset", {}).then(function (data) {
-    applyServerConfig(data.config, data.warnings);
-    S.slaveId = S.cfg.ui.slaveId;
-    S.masterId = S.cfg.ui.masterId;
-    S.area = S.cfg.ui.area;
-    S.logScope = {kind: "all", id: ""};
-    setNotice("已恢复示例配置。");
-    renderAll();
-    refreshState();
-    pollLogs();
-  }).catch(function (e) { setNotice("恢复示例失败：" + e.message); });
-});
-$("btnExportYaml").addEventListener("click", function () { downloadUrl("/api/config.yaml"); });
-$("btnExportMasters").addEventListener("click", function () { downloadUrl("/api/masters.yaml"); });
-$("btnExportJson").addEventListener("click", function () {
-  downloadText("modbus_config.json", JSON.stringify(S.cfg, null, 2), "application/json");
-});
-$("btnExportCsv").addEventListener("click", function () {
-  downloadText("modbus_points.csv", configToCsv(S.cfg), "text/csv;charset=utf-8");
-});
+$("btnImportAll").addEventListener("click", openImportAll);
 function refreshState() {
   return api("/api/state").then(function (data) {
     if (!S.cfgDirty) S.cfg = data.config;
@@ -1759,6 +1836,6 @@ function refreshState() {
 }
 refreshState().then(pollLogs);
 setInterval(refreshState, 1000);
-setInterval(pollLogs, 1000);
+setInterval(pollLogs, 300);
 setInterval(pollTick, 100);
 

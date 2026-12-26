@@ -11,7 +11,8 @@ from .config.yamlio import yaml_dump
 from .default_config import EMBEDDED_CONFIG
 from . import logs as logs_module
 from .logs import log
-from .modbus.master import master_exchange, master_scan, master_test, master_write
+from .modbus.master import (master_connection, master_exchange, master_scan,
+                             master_test, master_write)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -19,7 +20,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 def slave_template_yaml(unit_id, port):
     header = (
         "# 用 YAML 添加从站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的设备 YAML，或导入 .yaml 文件。\n"
-        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU\n"
+        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU，both=同一端口同时支持两种（自动识别）\n"
         "# area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
         "# behavior: static 固定，或 {kind: increment, interval_sec: 5, step: 1, min: 0, max: 100} 自增（还有 decrement/random/toggle/sine）\n"
     )
@@ -112,6 +113,11 @@ def create_app(manager):
 
     class PauseRequest(BaseModel):
         running: bool = True
+        slaveId: Optional[str] = None
+
+    class MasterConnectionRequest(BaseModel):
+        conn: dict[str, Any]
+        action: str = "connect"
 
     class MasterRequest(BaseModel):
         conn: dict[str, Any]
@@ -282,14 +288,6 @@ def create_app(manager):
             if dup:
                 raise ValueError("端口 %d 上已经有 Unit ID %d 的从站「%s」。同端口换 unit_id，或换 port。"
                                  % (slave["port"], slave["unitId"], dup["name"]))
-            conflict = next((s for s in current["slaves"]
-                             if s["id"] != slave["id"] and s["port"] == slave["port"]
-                             and s["protocol"] != slave["protocol"]), None)
-            if conflict:
-                raise ValueError("端口 %d 上已有%s的从站「%s」，同端口监听协议要一致。换 port，或把 protocol 改成一致。"
-                                 % (slave["port"],
-                                    "TCP 转 RTU" if conflict["protocol"] == "rtu" else "标准 Modbus TCP",
-                                    conflict["name"]))
             if existing is not None:
                 current["slaves"] = [slave if s["id"] == slave["id"] else s
                                      for s in current["slaves"]]
@@ -370,11 +368,29 @@ def create_app(manager):
     def api_set(req: SetValueRequest):
         return {"ok": True, "value": manager.set_value(req.slaveId, req.area, req.address, req.value)}
 
-    @app.post("/api/pause", summary="暂停/继续模拟数据变化")
+    @app.post("/api/pause", summary="暂停/继续模拟（带 slaveId 只暂停该从站）")
     def api_pause(req: PauseRequest):
+        if req.slaveId:
+            slave = manager.slaves.get(req.slaveId)
+            if slave is None:
+                raise ValueError("从站不存在")
+            if req.running:
+                manager.paused_slaves.discard(req.slaveId)
+            else:
+                manager.paused_slaves.add(req.slaveId)
+            log("system", "从站「%s」模拟已%s（仍在监听）"
+                % (slave.name, "继续" if req.running else "暂停"),
+                slave_id=slave.id, port=slave.port)
+            return {"ok": True, "running": manager.running,
+                    "pausedSlaves": sorted(manager.paused_slaves)}
         manager.running = req.running
         log("system", "模拟已继续" if manager.running else "模拟已暂停（从站仍在监听）")
-        return {"ok": True, "running": manager.running}
+        return {"ok": True, "running": manager.running,
+                "pausedSlaves": sorted(manager.paused_slaves)}
+
+    @app.post("/api/master/connection", summary="主站长连接手动断开/连接")
+    def api_master_connection(req: MasterConnectionRequest):
+        return master_connection(req.conn, req.action)
 
     @app.post("/api/reset-values", summary="数值重置为点位初始值")
     def api_reset_values():

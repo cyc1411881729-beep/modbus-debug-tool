@@ -1,4 +1,4 @@
-"""从站监听服务：一个端口一个 PortServer，TCP / RTU over TCP。"""
+"""从站监听服务：一个端口一个 PortServer，TCP / RTU over TCP / both 双协议自动识别。"""
 import socket
 import struct
 import threading
@@ -38,6 +38,10 @@ class PortServer:
         self.sock = srv
         self.thread = None
 
+    def _proto_label(self):
+        return {"rtu": "TCP 转 RTU", "both": "TCP+RTU 双协议（自动识别）"}.get(
+            self.protocol, "标准 Modbus TCP")
+
     def start(self):
         self._started = True
         self.thread = threading.Thread(target=self._accept_loop, daemon=True)
@@ -45,7 +49,7 @@ class PortServer:
         units = ", ".join(str(u) for u in sorted(self.slaves_by_unit))
         log("system", "Modbus 监听 %s:%d（%s），从站 Unit ID: %s"
             % (self.host, self.port,
-               "TCP 转 RTU" if self.protocol == "rtu" else "标准 Modbus TCP", units),
+               self._proto_label(), units),
             port=self.port)
 
     def stop(self):
@@ -82,14 +86,15 @@ class PortServer:
             threading.Thread(target=self._handle_client, args=(conn, addr),
                              daemon=True).start()
 
-    def _dispatch(self, unit, pdu, peer, raw_frame):
+    def _dispatch(self, unit, pdu, peer, raw_frame, proto=""):
         fc = pdu[0] if pdu else 0
         is_write = fc in (5, 6, 15, 16)
         slave = self.slaves_by_unit.get(unit)
         log(["write", "frame"] if is_write else ["frame"],
-            "收到请求 %s -> 端口 %d Unit %d%s %s"
+            "收到请求 %s -> 端口 %d Unit %d%s [%s] %s"
             % (peer, self.port, unit,
-               "「%s」" % slave.name if slave else "", pdu_summary(pdu)),
+               "「%s」" % slave.name if slave else "",
+               proto or self._proto_label(), pdu_summary(pdu)),
             hexs(raw_frame), slave_id=slave.id if slave else None, port=self.port)
         if unit == 0:
             if is_write:
@@ -152,11 +157,13 @@ class PortServer:
         units = ", ".join(str(u) for u in sorted(self.slaves_by_unit)) or "无"
         log("conn", "主站上线 %s -> 端口 %d（%s，本端口 Unit ID: %s）"
             % (peer, self.port,
-               "TCP 转 RTU" if self.protocol == "rtu" else "标准 Modbus TCP", units),
+               self._proto_label(), units),
             port=self.port)
         try:
             if self.protocol == "rtu":
                 self._handle_rtu(conn, peer)
+            elif self.protocol == "both":
+                self._handle_both(conn, peer)
             else:
                 self._handle_tcp(conn, peer)
         except (ConnectionError, OSError):
@@ -251,6 +258,80 @@ class PortServer:
                 slave = self.slaves_by_unit.get(unit)
                 log("frame", "发送响应 -> %s Unit %d FC%02d" % (peer, unit, resp[0]),
                     hexs(out), slave_id=slave.id if slave else None, port=self.port)
+
+
+    def _handle_both(self, conn, peer):
+        """同一端口同时接受标准 Modbus TCP 和 RTU over TCP：逐帧自动识别。
+        MBAP 头（协议标识 0、长度合理）按 TCP；CRC 校验通过的按 RTU；
+        都不像的字节丢弃重新对齐，不断开连接。"""
+        buf = bytearray()
+        conn.settimeout(0.5)
+        while not self.stopped:
+            parsed = self._try_parse_both(bytes(buf))
+            if parsed is None:
+                try:
+                    chunk = conn.recv(4096)
+                except (socket.timeout, TimeoutError):
+                    continue
+                if not chunk:
+                    break
+                buf += chunk
+                if len(buf) > 8192:
+                    log("error", "收到无法识别的长数据来自 %s，丢弃 %d 字节" % (peer, len(buf)),
+                        port=self.port)
+                    buf = bytearray()
+                continue
+            consumed, unit, pdu, frame, proto, tid = parsed
+            del buf[:consumed]
+            if pdu is None:  # 垃圾字节
+                continue
+            resp = self._dispatch(unit, pdu, peer, frame, proto=proto)
+            if resp is None:
+                continue
+            if proto == "TCP":
+                out = struct.pack(">HHHB", tid, 0, len(resp) + 1, unit) + resp
+            else:
+                out = bytes([unit]) + resp
+                out += crc16(out)
+            conn.sendall(out)
+            if not (resp[0] & 0x80):
+                slave = self.slaves_by_unit.get(unit)
+                log("frame", "发送响应 [%s] -> %s Unit %d FC%02d" % (proto, peer, unit, resp[0]),
+                    hexs(out), slave_id=slave.id if slave else None, port=self.port)
+
+    @staticmethod
+    def _try_parse_both(buf):
+        """返回 (consumed, unit, pdu, frame, proto, tid)；数据不够返回 None；
+        pdu=None 表示丢弃 consumed 个垃圾字节。"""
+        if len(buf) < 2:
+            return None
+        # RTU 优先校验：功能码已知且 CRC 对得上就是 RTU 帧
+        fc = buf[1]
+        rtu_len = None
+        if fc in (1, 2, 3, 4, 5, 6):
+            rtu_len = 8
+        elif fc in (15, 16) and len(buf) >= 7:
+            rtu_len = 9 + buf[6]
+        if rtu_len and len(buf) >= rtu_len and crc16(buf[:rtu_len - 2]) == buf[rtu_len - 2:rtu_len]:
+            frame = buf[:rtu_len]
+            return rtu_len, frame[0], frame[1:-2], frame, "RTU", 0
+        # Modbus TCP：MBAP 协议标识必须为 0，长度 2~260，PDU 功能码合理
+        if len(buf) >= 7:
+            tid, pid, length, unit = struct.unpack(">HHHB", buf[:7])
+            if pid == 0 and 2 <= length <= 260:
+                if len(buf) < 6 + length:
+                    # 还没收齐；但若已构成完整 RTU 帧上面已处理，这里等更多数据
+                    return None
+                pdu = buf[7:6 + length]
+                if pdu and (pdu[0] in (1, 2, 3, 4, 5, 6, 15, 16) or pdu[0] & 0x80):
+                    return 6 + length, unit, pdu, buf[:6 + length], "TCP", tid
+        # 数据还不够判断 RTU 帧长时先等（避免把半帧当垃圾）
+        if rtu_len and len(buf) < rtu_len and not (
+                len(buf) >= 7 and struct.unpack(">H", buf[2:4])[0] == 0):
+            return None
+        if fc in (15, 16) and len(buf) < 7:
+            return None
+        return 1, 0, None, b"", "", 0
 
 
 # ------------------------------------------------------------------ manager

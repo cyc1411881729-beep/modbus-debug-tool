@@ -120,13 +120,10 @@ def sanitize_config(raw):
             continue
         unit_id = int(round(_num(s.get("unitId"), 1, 1, 247)))
         port = int(round(_num(s.get("port"), 502, 1, 65535)))
-        protocol = "rtu" if s.get("protocol") == "rtu" else "tcp"
+        protocol = s.get("protocol") if s.get("protocol") in ("tcp", "rtu", "both") else "tcp"
         if (port, unit_id) in seen_unit_port:
             continue
-        if port in port_protocol and port_protocol[port] != protocol:
-            raise ValueError(
-                "端口 %d 上从站监听协议不一致（%s 和 %s），同端口要一致，换端口或改协议"
-                % (port, port_protocol[port], protocol))
+        # 同端口可混 tcp/rtu/both：端口自动按双协议识别帧格式
         seen_unit_port.add((port, unit_id))
         port_protocol[port] = protocol
         clean_id = _safe_id(s.get("id"), seen_ids)
@@ -217,7 +214,7 @@ def sanitize_config(raw):
 
 YAML_HEADER = (
     "# Modbus 调试工具配置（YAML）\n"
-    "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
+    "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU，both=同一端口同时支持两种（从站）；area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
     "# behavior: static 固定 / increment 自增 / decrement 自减 / random 随机 / toggle 翻转 / sine 正弦\n"
 )
 

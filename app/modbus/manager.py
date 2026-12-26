@@ -27,6 +27,7 @@ class Manager:
         self.port_servers = {}
         self.port_errors = {}
         self.running = True
+        self.paused_slaves = set()  # 单独暂停模拟的从站 id
         self.web_port = None
         self.web_engine = ""
 
@@ -88,7 +89,11 @@ class Manager:
             old_cfg = self.config
             wanted = {}
             for s in cfg["slaves"]:
-                wanted[s["port"]] = s["protocol"]
+                prev = wanted.get(s["port"])
+                # 同端口混 tcp/rtu 或任一 both -> 端口双协议自动识别
+                wanted[s["port"]] = s["protocol"] if prev in (None, s["protocol"]) else "both"
+                if s["protocol"] == "both":
+                    wanted[s["port"]] = "both"
             created = {}
             for port, protocol in sorted(wanted.items()):
                 existing = self.port_servers.get(port)
@@ -238,6 +243,7 @@ class Manager:
                 "webPort": self.web_port,
                 "webEngine": self.web_engine,
                 "running": self.running,
+                "pausedSlaves": sorted(self.paused_slaves),
                 "config": self.config,
                 "values": values,
                 "times": times,
@@ -293,7 +299,8 @@ class Manager:
             if self.running:
                 now = time.monotonic()
                 for slave in list(self.slaves.values()):
-                    slave.tick(now)
+                    if slave.id not in self.paused_slaves:
+                        slave.tick(now)
             time.sleep(0.1)
 
     def local_slave_for(self, conn):

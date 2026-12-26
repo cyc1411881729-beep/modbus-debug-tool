@@ -9,16 +9,18 @@
     <h1>Modbus 调试工具</h1>
     <span class="version-badge" id="versionBadge" title="程序版本号，每次修改递增">版本 __PROGRAM_VERSION__</span>
     <span style="margin-left:auto" class="flexwrap">
-      <button type="button" id="btnPause" class="btn">⏸ 暂停模拟</button>
-      <button type="button" id="btnResetValues" class="btn">重置数值</button>
+      <button type="button" id="btnExportAll" class="btn">⬇ 导出</button>
+      <button type="button" id="btnImportAll" class="btn">⬆ 导入</button>
       <span class="meta" id="saveStatus" role="status">加载中…</span>
     </span>
   </header>
   <p id="notice" class="notice hidden" role="status"></p>
 
   <section aria-label="设备" style="margin-top:16px">
+    <h2 style="font-size:15px;margin-bottom:8px">设备列表</h2>
     <div id="slaveTabs" class="flexwrap"></div>
-    <div id="deviceCard" class="card" style="margin-top:12px"><p class="empty">加载中…</p></div>
+    <h2 style="font-size:15px;margin:16px 0 0">设备详情</h2>
+    <div id="deviceCard" class="card" style="margin-top:8px"><p class="empty">加载中…</p></div>
 
     <section aria-label="点位" class="card" id="pointsSection">
       <div class="flexwrap">
@@ -71,35 +73,6 @@
       <button type="button" class="btn" id="btnLogExport">导出日志</button>
     </div>
     <div id="logBox" class="log-box" aria-label="日志内容"></div>
-  </section>
-
-  <section aria-label="导入导出" class="card">
-    <h2>导入 / 导出</h2>
-    <p class="desc">配置保存在 <code id="stepConfigPath">modbus_config.yaml</code>，改完保存立即生效；接口文档在 <code>/docs</code>。</p>
-    <div class="flexwrap" style="margin-top:12px">
-      <button type="button" class="btn-primary" id="btnExportYaml">⬇ 导出配置 YAML</button>
-      <button type="button" class="btn" id="btnExportMasters">导出连接 YAML</button>
-      <button type="button" class="btn" id="btnExportJson">导出配置 JSON</button>
-      <button type="button" class="btn" id="btnExportCsv">导出点位 CSV</button>
-    </div>
-    <form id="webPortForm" class="webport-form">
-      <label><span class="label">网页端口（重启程序后生效）</span>
-        <input name="webPort" id="webPortInput" type="number" min="1" max="65535" class="input webport-input">
-      </label>
-      <button type="submit" class="btn">保存端口</button>
-    </form>
-    <h3 style="margin-top:20px">导入整份配置（替换当前配置）</h3>
-    <p class="desc">支持整份配置 YAML（推荐）、旧 JSON，或点位 CSV。</p>
-    <div class="flexwrap" style="margin-top:8px">
-      <label class="btn" style="cursor:pointer">选择 YAML / JSON / CSV 文件
-        <input type="file" id="importFile" accept=".yaml,.yml,.json,.csv,.txt" aria-label="选择要导入的 YAML、JSON 或 CSV 文件" class="hidden">
-      </label>
-    </div>
-    <textarea id="importText" class="import-text" aria-label="粘贴要导入的 YAML、JSON 或 CSV" placeholder="slaves:&#10;  - name: 1号从站&#10;    unit_id: 1&#10;    port: 502&#10;    counts: {coil: 24, discrete: 16, holding: 1000, input: 100}"></textarea>
-    <div class="flexwrap" style="margin-top:8px">
-      <button type="button" id="btnImport" class="btn-primary">导入</button>
-      <button type="button" id="btnResetExample" class="btn">恢复示例配置</button>
-    </div>
   </section>
   <footer>程序版本 <span id="version">–</span> · 网页引擎 <span id="webEngine">FastAPI</span> · 配置文件 <span id="configPath">–</span></footer>
 </div>

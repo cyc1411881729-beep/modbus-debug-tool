@@ -237,7 +237,7 @@ def parse_slave_yaml(text):
     slave_raw = _pick(root, "device", "slave")
     if slave_raw is None and isinstance(root.get("slaves"), list):
         if len(root["slaves"]) != 1:
-            raise ValueError("这个 YAML 里有 %d 个从站；添加单个设备请只保留一个，或去下面「导入」整份配置。"
+            raise ValueError("这个 YAML 里有 %d 个从站；添加单个设备请只保留一个，或用顶部「导入」整份配置。"
                              % len(root["slaves"]))
         slave_raw = root["slaves"][0]
     if slave_raw is None:
@@ -253,8 +253,8 @@ def parse_slave_yaml(text):
         raise ValueError("unit_id（站号）要在 1~247。")
     if not isinstance(port, (int, float)) or int(port) != port or not (1 <= port <= 65535):
         raise ValueError("port 要在 1~65535。")
-    if slave["protocol"] not in ("tcp", "rtu"):
-        raise ValueError("protocol 只能是 tcp（标准 Modbus TCP）或 rtu（TCP 转 RTU）。")
+    if slave["protocol"] not in ("tcp", "rtu", "both"):
+        raise ValueError("protocol 只能是 tcp（标准 Modbus TCP）、rtu（TCP 转 RTU）或 both（同时支持两种）。")
     for area in AREAS:
         v = slave[COUNT_KEY[area]]
         if not isinstance(v, (int, float)) or int(v) != v or not (0 <= v <= 65536):
