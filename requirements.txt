@@ -1,0 +1,4 @@
+fastapi>=0.110
+uvicorn>=0.29
+# 可选：完整 YAML 解析（不装也能用程序内置的 YAML 子集解析器）
+# pyyaml>=6.0
