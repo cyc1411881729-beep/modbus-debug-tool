@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import socket
 import threading
 import time
 
@@ -238,6 +239,10 @@ class Manager:
                                 times["%s:%s:%d" % (slave.id, area, addr)] = {
                                     "modified": modified, "read": last_read}
             from .master import connection_status, point_times_snapshot
+            slave_conns = {}
+            for slave in self.slaves.values():
+                srv = self.port_servers.get(slave.port)
+                slave_conns[slave.id] = srv.connections_snapshot() if srv else []
             return {
                 "version": PROGRAM_VERSION,
                 "webPort": self.web_port,
@@ -249,10 +254,45 @@ class Manager:
                 "times": times,
                 "masterTimes": point_times_snapshot(),
                 "masterConns": connection_status(),
+                "slaveConns": slave_conns,
                 "configFile": self.config_path,
                 "logFile": logs_module.LOGGER.path if logs_module.LOGGER else "",
                 "portErrors": {str(k): v for k, v in self.port_errors.items()},
             }
+
+    def test_slave_port(self, port, existing_id=None):
+        """添加/编辑从站时测试监听端口：可用 / 已被本程序从站占用 /
+        被其他程序占用 / 无权限。只试绑定后立即释放，不真正监听。"""
+        try:
+            port = int(port)
+        except (TypeError, ValueError):
+            raise ValueError("端口要填整数")
+        if not (1 <= port <= 65535):
+            raise ValueError("端口要在 1~65535")
+        with self.lock:
+            srv = self.port_servers.get(port)
+            occupants = [s for s in self.config["slaves"] if s["port"] == port] if self.config else []
+        if srv is not None:
+            names = "、".join("「%s」Unit %d" % (s["name"], s["unitId"]) for s in occupants) or "已有从站"
+            mine = existing_id and any(s["id"] == existing_id for s in occupants)
+            return {"ok": True, "available": False, "port": port,
+                    "text": ("端口 %d 已在本程序监听（%s）%s。同端口可再加不同 Unit ID 的从站，"
+                             "协议不同会自动双协议识别。"
+                             % (port, names, "，就是当前编辑的设备" if mine else ""))}
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((self.host, port))
+        except PermissionError:
+            return {"ok": False, "available": False, "port": port,
+                    "text": "端口 %d 无权限监听（特权端口）：换 1502 等高端口，或用 sudo 运行程序。" % port}
+        except OSError as e:
+            return {"ok": False, "available": False, "port": port,
+                    "text": "端口 %d 已被其他程序占用，无法监听：%s。换个端口，或关掉占用它的程序。" % (port, e)}
+        finally:
+            probe.close()
+        return {"ok": True, "available": True, "port": port,
+                "text": "端口 %d 可用：当前没人监听，添加从站后会开始监听。" % port}
 
     def set_value(self, slave_id, area, addr, value):
         slave = self.slaves.get(slave_id)

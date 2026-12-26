@@ -68,7 +68,8 @@ def master_template_yaml(port=502):
 
 def create_app(manager):
     from fastapi import FastAPI, Query
-    from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+    from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse, Response,
+                                   StreamingResponse)
     from pydantic import BaseModel, Field
     from typing import Any, Optional
 
@@ -127,6 +128,10 @@ def create_app(manager):
 
     class MasterTestRequest(BaseModel):
         conn: dict[str, Any]
+
+    class SlaveTestRequest(BaseModel):
+        port: int
+        existing_id: Optional[str] = None
 
     class MasterScanRequest(BaseModel):
         conn: dict[str, Any]
@@ -233,6 +238,51 @@ def create_app(manager):
     @app.get("/api/logs", summary="增量拉取日志（带 slaveId/masterId 和时间戳）")
     def api_logs(since: int = 0):
         return logs_module.LOGGER.since(since)
+
+    @app.get("/api/events", summary="SSE 推送：状态变化和日志实时推送（前端不再轮询）",
+             include_in_schema=False)
+    def api_events():
+        import hashlib
+        import queue as queue_module
+
+        def gen():
+            q = logs_module.LOGGER.subscribe() if logs_module.LOGGER else queue_module.Queue()
+            last_hash = ""
+            last_beat = 0.0
+            try:
+                # 先推一份当前状态和最近日志，前端打开页面即有数据
+                backlog = logs_module.LOGGER.since(0) if logs_module.LOGGER else {"entries": [], "lastId": 0}
+                yield "event: logs\ndata: %s\n\n" % json.dumps(backlog, ensure_ascii=False)
+                while True:
+                    try:
+                        entry = q.get(timeout=0.5)
+                        yield "event: log\ndata: %s\n\n" % json.dumps(entry, ensure_ascii=False)
+                        # 把队列里积压的一并推完，避免逐条等
+                        while True:
+                            try:
+                                entry = q.get_nowait()
+                            except queue_module.Empty:
+                                break
+                            yield "event: log\ndata: %s\n\n" % json.dumps(entry, ensure_ascii=False)
+                    except queue_module.Empty:
+                        pass
+                    state = manager.state()
+                    digest = hashlib.md5(json.dumps(state, ensure_ascii=False,
+                                                     sort_keys=True, default=str).encode()).hexdigest()
+                    if digest != last_hash:
+                        last_hash = digest
+                        yield "event: state\ndata: %s\n\n" % json.dumps(state, ensure_ascii=False)
+                    import time as _time
+                    if _time.monotonic() - last_beat > 15:
+                        last_beat = _time.monotonic()
+                        yield ": heartbeat\n\n"
+            finally:
+                if logs_module.LOGGER:
+                    logs_module.LOGGER.unsubscribe(q)
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                        headers={"Cache-Control": "no-cache",
+                                 "X-Accel-Buffering": "no"})
 
     @app.get("/api/logs/export", summary="导出日志文本（可按从站/连接过滤，带 Δ 时间差）")
     def api_logs_export(slave_id: str = "", master_id: str = ""):
@@ -406,6 +456,10 @@ def create_app(manager):
     @app.post("/api/master", summary="主站调试：发送一帧任意功能码")
     def api_master(req: MasterRequest):
         return master_exchange(req.conn, req.fc, req.address, req.value)
+
+    @app.post("/api/slave-test", summary="添加/编辑从站时测试监听端口是否可用")
+    def api_slave_test(req: SlaveTestRequest):
+        return manager.test_slave_port(req.port, req.existing_id)
 
     @app.post("/api/master-test", summary="主站调试：测试连接")
     def api_master_test(req: MasterTestRequest):

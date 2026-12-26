@@ -3,7 +3,7 @@
 一个本地运行的 Modbus 调试工具：既当从站模拟器，又当主站调试客户端。
 网页和接口全部由 **FastAPI** 提供（接口文档在 `/docs`），配置用 **YAML** 保存。
 
-当前版本：2026-12-26-ui-layout1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
+当前版本：2026-12-26-sse-conn1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
 
 ## 安装与运行
 
@@ -97,8 +97,9 @@ modbus-debug-tool/
 - **主站长连接与网关适应**：长连接按 IP:端口+协议复用，扫描/轮询/写入/
   测试连接都复用同一条 TCP 连接；界面显示连接状态（已连接/重连中/已断开），
   断线按 1/2/5/10/30 秒退避自动重连，上下线记日志。对方是网关、连接上
-  广播其他设备（A/B）的轮询数据时，事务号/Unit ID/功能码与当前请求
-  不匹配的帧（及无法解析的垃圾数据）直接丢弃并记日志，继续等待匹配响应，
+  广播其他设备（A/B）的轮询数据时，后台读线程持续读取：事务号/Unit ID/
+  功能码与当前请求不匹配的帧（及无法解析的垃圾数据）直接丢弃并记日志，
+  空闲时收到的广播帧也立即记日志打印（注明无待响应请求/Unit/功能码/十六进制），
   不断开连接；超时只算本次请求失败，连接保持。同一个网关 IP:端口下挂
   多个 485 从站时，可建多个主站设备（不同 Unit ID）共享同一条物理连接，
   请求串行排队、各设备点位/扫描/日志独立。RTU over TCP 同理按
@@ -106,6 +107,10 @@ modbus-debug-tool/
   手动发送功能码折叠在下方，点发送后立即自动折叠，结果看日志/结果框。扫描范围、点位名称、监视设定随主站设备
   保存（YAML 里是 `watch`，`enabled: false` 表示只命名不轮询），
   界面选择也保存。
+- **从站在线连接**：从站设备信息显示「在线 N 个连接」，点击展开每个连接
+  对方的 IP:端口、协议、最近 Unit、连接时间和已连接时长，断开后自动消失。
+- **添加设备测试连接**：添加/编辑从站时有「测试连接（端口）」，测监听端口
+  是否可用、已被本程序从站占用、被其他程序占用或无权限；主站测试连接保留。
 - **日志**：点不同的设备显示各自的日志，带与上一条的时间差 Δ；
   主站上下线、请求/响应报文（功能码、地址、数量、原始十六进制、异常码；
   主站收到任何消息立即打印，包括轮询响应和丢弃的不匹配广播帧）、
@@ -170,11 +175,29 @@ device:
 - `counts` 是四区点位数量，未定义地址读出来是 0；
   points 写了超出 counts 的地址会自动把 counts 扩到够用
 
+## 网页与后端如何通讯
+
+- **页面**：浏览器打开 `/`，FastAPI 返回 `app/static/index.html`，再加载
+  `/static/style.css` 和 `/static/app.js`（带版本号防缓存）。
+- **实时推送（SSE）**：前端用 `EventSource` 连 `GET /api/events`
+  （Server-Sent Events）。后端状态有变化时推 `state` 事件（配置、实时数值、
+  修改/读取时间、主站长连接状态、从站在线连接），新日志产生即推 `log`
+  事件，连接建立先推 `logs`（最近日志）补齐。前端收到推送只更新数据区域，
+  输入框聚焦/编辑期间不重渲染该区域，手机键盘不会被刷新收起。
+  SSE 断线浏览器会自动重连。选 SSE 而不是 WebSocket：这里只有后端→前端
+  单向推送，SSE 简单可靠、断线自动重连，不用维护双向协议。
+- **操作请求（REST）**：保存配置、扫描、写入、手动发送功能码、测试连接、
+  导入导出等都是前端发 `fetch` POST/GET 到 `/api/...` 接口，后端处理后
+  返回 JSON 结果；结果引起的日志/状态变化再经 SSE 推回页面。
+- 前端**不再定时轮询** `/api/state`、`/api/logs` 刷新整页（只剩主站轮询
+  功能本身的定时扫描，那是调设备用的）。`/api/state`、`/api/logs` 接口保留，
+  供手动刷新和外部调用。
+
 ## 接口（FastAPI）
 
 启动后打开 http://localhost:8080/docs 看全部接口，主要有：
 
-- `GET /api/state` 当前配置、实时数值、每点位修改/读取时间（`times` 从站、`masterTimes` 主站）和主站长连接状态（`masterConns`：状态/连接次数/已丢弃不匹配帧数）
+- `GET /api/state` 当前配置、实时数值、每点位修改/读取时间（`times` 从站、`masterTimes` 主站）和主站长连接状态（`masterConns`）、从站在线连接（`slaveConns`：对方 IP:端口/连接时间/时长/协议）
 - `GET /api/device-template?type=slave|master` 添加设备的 YAML 模板
 - `POST /api/device-yaml` 用 YAML 添加/编辑单个设备（body: `{type, yaml, existing_id}`）
 - `GET /api/devices/{slave|master}/{id}.yaml` 导出单个设备 YAML
@@ -183,5 +206,7 @@ device:
 - `POST /api/masters-yaml` 批量导入主站连接 YAML（追加/替换）
 - `POST /api/master/scan` 主站扫描一个区域；`POST /api/master/write` 写线圈/保持寄存器
 - `POST /api/master` 发送任意功能码；`POST /api/master-test` 测试连接
+- `GET /api/events` SSE 推送（state 状态变化 / log 新日志 / logs 最近日志）
+- `POST /api/slave-test` 添加从站测试监听端口（body: `{port, existing_id}`）
 - `GET /api/logs?since=0` 增量日志（带 slaveId/masterId 和时间戳，可算时间差）
 - 旧接口 `/api/slave-yaml`、`/api/slaves/{id}.yaml`、`/api/slave-template` 保留兼容

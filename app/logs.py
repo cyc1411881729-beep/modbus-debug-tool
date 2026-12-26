@@ -1,5 +1,6 @@
 """日志：内存环形缓冲（网页）+ 本地日志文件，带设备归属和时间差导出。"""
 import collections
+import queue
 import os
 import threading
 import time
@@ -17,6 +18,7 @@ class Logger:
         self.entries = collections.deque(maxlen=3000)
         self.lock = threading.Lock()
         self.next_id = 1
+        self._subscribers = set()  # SSE 订阅队列，日志产生即推送
         self.file = None
         if log_path:
             try:
@@ -46,6 +48,11 @@ class Logger:
             entry["id"] = self.next_id
             self.next_id += 1
             self.entries.append(entry)
+            for q in list(self._subscribers):
+                try:
+                    q.put_nowait(entry)
+                except queue.Full:
+                    pass  # 慢消费者丢弃，前端重连时会补拉
             if self.file:
                 try:
                     self.file.write("%s %s [%s] %s%s\n" % (
@@ -58,6 +65,16 @@ class Logger:
         print("[%s] [%s] %s%s" % (entry["time"], LOG_LABEL.get(types[0], types[0]),
                                   msg, (" " + hex_text) if hex_text else ""), flush=True)
         return entry
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=2000)
+        with self.lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q):
+        with self.lock:
+            self._subscribers.discard(q)
 
     def since(self, since_id, limit=800):
         with self.lock:

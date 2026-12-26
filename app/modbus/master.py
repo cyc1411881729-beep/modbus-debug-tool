@@ -191,13 +191,25 @@ _BACKOFF = (1, 2, 5, 10, 30)
 
 
 class _LongConn:
+    """一条物理长连接 + 后台持续读线程。
+
+    读线程一直收数据：有待响应请求且帧匹配（事务号/Unit/功能码）就交给
+    请求；其余帧（网关广播的其他设备数据、空闲时收到的帧、垃圾数据）
+    立即记日志并丢弃，不断开连接。这样网关一直广播时日志能实时看到，
+    不会堆在缓冲区里等下次请求才被读到。
+    """
+
     def __init__(self, key, conn):
         self.key = key
         self.conn = conn
         self.fingerprint = self._fp(conn)
         self.sock = None
         self.buf = bytearray()
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()       # 请求串行锁（一次一个请求）
+        self.io_lock = threading.Lock()    # 保护 sock/buf/pending
+        self.pending = None                # {tid, unit, fc, conn, event, frame, pdu, error}
+        self.generation = 0
+        self.garbage = 0
         self.state = "disconnected"  # connected / reconnecting / disconnected
         self.failures = 0
         self.next_retry = 0.0
@@ -208,8 +220,6 @@ class _LongConn:
         self.manual_off = False  # 用户手动断开：不自动重连，等点「连接」
         self.master_ids = set()
         self._reconnecting = False
-        self._discard_log_at = 0.0
-        self._discard_suppressed = 0
 
     @staticmethod
     def _fp(conn):
@@ -223,14 +233,30 @@ class _LongConn:
             self.master_ids.add(conn["id"])
         self.conn = conn
 
+    def _shutdown_sock(self, sock):
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+
     def _close_locked(self, reason=""):
-        if self.sock is not None:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-            self.sock = None
+        """调用方须持 lock。关连接并唤醒读线程/待响应请求。"""
+        with self.io_lock:
+            sock, self.sock = self.sock, None
             self.buf = bytearray()
+            self.generation += 1
+            pending, self.pending = self.pending, None
+        if pending is not None:
+            pending["error"] = reason or "连接已断开"
+            pending["event"].set()
+        if sock is not None:
+            self._shutdown_sock(sock)
             log("conn", "主站长连接下线 %s:%d（%s，共 %d 个主站设备共用）%s"
                 % (self.conn["host"], self.conn["port"],
                    "TCP 转 RTU" if self.conn["protocol"] == "rtu" else "标准 Modbus TCP",
@@ -250,7 +276,7 @@ class _LongConn:
         return delay
 
     def _start_reconnect_thread(self):
-        if self._reconnecting or self.closed:
+        if self._reconnecting or self.closed or self.manual_off:
             return
         self._reconnecting = True
         threading.Thread(target=self._reconnect_loop, daemon=True,
@@ -258,16 +284,16 @@ class _LongConn:
 
     def _reconnect_loop(self):
         try:
-            while not self.closed:
+            while not self.closed and not self.manual_off:
                 with self.lock:
-                    if self.sock is not None or self.closed:
+                    if self.sock is not None or self.closed or self.manual_off:
                         return
                     wait = self.next_retry - time.monotonic()
                 if wait > 0:
                     time.sleep(min(wait, 1.0))
                     continue
                 with self.lock:
-                    if self.sock is not None or self.closed:
+                    if self.sock is not None or self.closed or self.manual_off:
                         return
                     try:
                         self._connect_locked()
@@ -286,19 +312,26 @@ class _LongConn:
                 % (self.conn["name"], self.conn["host"], self.conn["port"], e, delay),
                 **_log_scope(self.conn))
             raise
-        sock.settimeout(self.conn["timeoutSec"])
+        sock.settimeout(0.5)  # 读线程短超时轮转，及时处理断开/垃圾数据刷日志
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except OSError:
             pass
-        self.sock = sock
-        self.buf = bytearray()
+        with self.io_lock:
+            self.sock = sock
+            self.buf = bytearray()
+            self.garbage = 0
+            self.generation += 1
+            gen = self.generation
         self.state = "connected"
         self.failures = 0
         self.next_retry = 0.0
         self.last_error = ""
         self.connect_count += 1
-        log("conn", "主站长连接上线 -> %s:%d（%s，第 %d 次连接，同 IP:端口的不同 Unit 设备共用）"
+        threading.Thread(target=self._reader_loop, args=(sock, gen), daemon=True,
+                         name="master-reader-%s" % self.key).start()
+        log("conn", "主站长连接上线 -> %s:%d（%s，第 %d 次连接，同 IP:端口的不同 Unit 设备共用；"
+                    "后台持续读取，网关广播会实时记日志）"
             % (self.conn["host"], self.conn["port"],
                "TCP 转 RTU" if self.conn["protocol"] == "rtu" else "标准 Modbus TCP",
                self.connect_count), **_log_scope(self.conn))
@@ -316,11 +349,40 @@ class _LongConn:
         self._connect_locked()
 
     def drop_connection(self, reason):
-        """发送/接收出错：关连接、排自动重连。调用方须持 lock。"""
+        """发送出错：关连接、排自动重连。调用方须持 lock。"""
+        was = self.sock is not None
         self._close_locked(reason)
-        delay = self._schedule_retry_locked(reason)
-        log("conn", "主站长连接 %s 已断开（%s），%ds 后自动重连"
-            % (self.conn["name"], reason, delay), **_log_scope(self.conn))
+        if was or self.state != "reconnecting":
+            delay = self._schedule_retry_locked(reason)
+            log("conn", "主站长连接 %s 已断开（%s），%ds 后自动重连"
+                % (self.conn["name"], reason, delay), **_log_scope(self.conn))
+
+    def _reader_disconnected(self, sock, gen, reason):
+        """读线程发现对方断开：关连接、通知待响应请求、排自动重连。"""
+        with self.io_lock:
+            if self.sock is not sock or gen != self.generation:
+                return  # 已被手动断开/新连接取代
+            self.sock = None
+            self.buf = bytearray()
+            self.generation += 1
+            pending, self.pending = self.pending, None
+        if pending is not None:
+            pending["error"] = reason
+            pending["event"].set()
+        self._shutdown_sock(sock)
+        if self.closed or self.manual_off:
+            self.state = "disconnected"
+            return
+        # 排重连（退避）；重连线程会等请求锁，不与正在处理的请求抢
+        self.failures += 1
+        delay = _BACKOFF[min(self.failures - 1, len(_BACKOFF) - 1)]
+        self.next_retry = time.monotonic() + delay
+        self.state = "reconnecting"
+        self.last_error = reason
+        log("conn", "主站长连接下线 %s:%d（%s），%ds 后自动重连"
+            % (self.conn["host"], self.conn["port"], reason, delay),
+            **_log_scope(self.conn))
+        self._start_reconnect_thread()
 
     def close(self):
         with self.lock:
@@ -329,11 +391,132 @@ class _LongConn:
             self.state = "disconnected"
 
     def log_discard(self, reason, frame, conn=None):
-        """丢弃不匹配帧立即记日志（收到消息就打印，不限流合并）。"""
+        """丢弃不匹配/广播帧立即记日志（收到消息就打印，不限流合并）。"""
         self.dropped += 1
         who = conn or self.conn
-        log("frame", "主站 %s（Unit %d）收到并丢弃不匹配数据：%s（连接保持，继续等待匹配响应）"
+        log("frame", "主站 %s（Unit %d）收到广播/不匹配数据并丢弃：%s（连接保持）"
             % (who["name"], who["unitId"], reason), hexs(frame), **_log_scope(who))
+
+    def _flush_garbage(self):
+        with self.io_lock:
+            n, self.garbage = self.garbage, 0
+        if n:
+            self.log_discard("无法解析的垃圾数据 %d 字节（网关广播或其他协议数据）" % n, b"")
+
+    def _extract_frames(self):
+        """从 buf 提取完整帧。调用方须持 io_lock。
+        返回 [(frame, pdu, tid, unit, fc), ...]，垃圾字节计入 self.garbage。"""
+        frames = []
+        buf = self.buf
+        while True:
+            if self.conn["protocol"] == "rtu":
+                if len(buf) < 2:
+                    break
+                unit, fc = buf[0], buf[1]
+                base = fc & 0x7F
+                if fc & 0x80:
+                    flen = 5
+                elif base in (1, 2, 3, 4):
+                    if len(buf) < 3:
+                        break
+                    if buf[2] > 250:
+                        del buf[0]; self.garbage += 1; continue
+                    flen = 3 + buf[2] + 2
+                elif base in (5, 6, 15, 16):
+                    # 响应 8 字节；广播的请求 FC15/16 更长（字节数在第 7 字节）。
+                    # 先按 8 字节试 CRC，对不上且长度够再按请求帧长试。
+                    flen = 8
+                    if len(buf) >= 8 and crc16(bytes(buf[:6])) != bytes(buf[6:8]) \
+                            and base in (15, 16) and len(buf) >= 9:
+                        req_len = 9 + buf[6]
+                        if len(buf) >= req_len and crc16(bytes(buf[:req_len - 2])) == bytes(buf[req_len - 2:req_len]):
+                            flen = req_len
+                else:
+                    del buf[0]; self.garbage += 1; continue
+                if len(buf) < flen:
+                    break
+                frame = bytes(buf[:flen])
+                if crc16(frame[:-2]) != frame[-2:]:
+                    del buf[0]; self.garbage += 1; continue
+                del buf[:flen]
+                frames.append((frame, frame[1:-2], 0, unit, fc))
+            else:
+                if len(buf) < 7:
+                    break
+                tid, pid, length, unit = struct.unpack(">HHHB", bytes(buf[:7]))
+                if pid != 0 or length < 2 or length > 260:
+                    del buf[0]; self.garbage += 1; continue
+                if len(buf) < 6 + length:
+                    break
+                frame = bytes(buf[:6 + length])
+                del buf[:6 + length]
+                pdu = frame[7:]
+                frames.append((frame, pdu, tid, unit, pdu[0] if pdu else 0))
+        return frames
+
+    def _dispatch_frame(self, frame, pdu, tid, unit, fc):
+        with self.io_lock:
+            pending = self.pending
+            matched = False
+            if pending is not None:
+                if self.conn["protocol"] == "rtu":
+                    matched = unit == pending["unit"] and fc in (pending["fc"], pending["fc"] | 0x80)
+                else:
+                    matched = (tid == pending["tid"] and unit == pending["unit"]
+                               and fc in (pending["fc"], pending["fc"] | 0x80))
+            if matched:
+                self.pending = None
+        if matched:
+            pending["frame"] = frame
+            pending["pdu"] = pdu
+            pending["event"].set()
+            return
+        if pending is None:
+            reason = ("无待响应请求（网关广播）：%s Unit %d FC%02d %s"
+                      % ("RTU" if self.conn["protocol"] == "rtu" else "TCP 事务号 %d" % tid,
+                         unit, fc, pdu_summary(pdu) if pdu else ""))
+            self.log_discard(reason, frame)
+        else:
+            who = pending["conn"]
+            if self.conn["protocol"] == "rtu":
+                reason = ("RTU 帧 Unit %d/FC%02d 与请求 Unit %d/FC%02d 不匹配"
+                          "（可能是网关广播的其他设备数据）"
+                          % (unit, fc, pending["unit"], pending["fc"]))
+            else:
+                reason = ("TCP 帧事务号 %d/Unit %d/FC%02d 与请求事务号 %d/Unit %d/FC%02d 不匹配"
+                          "（可能是网关广播的其他设备数据）"
+                          % (tid, unit, fc, pending["tid"], pending["unit"], pending["fc"]))
+            self.log_discard(reason, frame, who)
+
+    def _reader_loop(self, sock, gen):
+        """后台持续读：空闲时广播帧也立即解析记日志，不等下次请求。"""
+        while True:
+            with self.io_lock:
+                if self.sock is not sock or gen != self.generation or self.closed:
+                    return
+            try:
+                chunk = sock.recv(4096)
+            except (socket.timeout, TimeoutError):
+                self._flush_garbage()
+                continue
+            except OSError as e:
+                self._reader_disconnected(sock, gen, "接收失败：%s" % e)
+                return
+            if not chunk:
+                self._reader_disconnected(sock, gen, "对方关闭了连接")
+                return
+            with self.io_lock:
+                if self.sock is not sock or gen != self.generation:
+                    return
+                self.buf += chunk
+                if len(self.buf) > 65536:  # 防广播洪水撑爆缓冲
+                    self.garbage += len(self.buf)
+                    self.buf = bytearray()
+                frames = self._extract_frames()
+            if frames:
+                self._flush_garbage()
+            for frame, pdu, tid, unit, fc in frames:
+                self._dispatch_frame(frame, pdu, tid, unit, fc)
 
     def status(self):
         return {"state": self.state, "host": self.conn["host"],
@@ -360,25 +543,28 @@ def _pool_entry(conn):
 
 
 def sync_pool(masters):
-    """配置保存后调用：登记各主站设备用的共享连接，
-    关掉已没有任何设备使用的长连接。"""
-    wanted = {}  # endpoint key -> {master ids}
+    """配置保存后调用：登记各主站设备用的共享连接（代表设备用于空闲
+    广播日志归属），关掉已没有任何设备使用的长连接。"""
+    wanted = {}  # endpoint key -> (代表 conn, {master ids})
     for m in masters or []:
         try:
             conn = sanitize_conn(m)
         except ValueError:
             continue
         key = "%s:%d:%s" % (conn["host"].lower(), conn["port"], conn["protocol"])
-        wanted.setdefault(key, set())
+        if key not in wanted:
+            wanted[key] = (conn, set())
         if conn.get("id"):
-            wanted[key].add(conn["id"])
+            wanted[key][1].add(conn["id"])
     with _pool_lock:
         stale = [k for k in _pool if k not in wanted]
         entries = [_pool.pop(k) for k in stale]
-        for k, ids in wanted.items():
+        for k, (conn, ids) in wanted.items():
             entry = _pool.get(k)
             if entry is not None:
                 entry.master_ids = set(ids)
+                if entry.conn.get("id") not in ids:
+                    entry.conn = conn
     for entry in entries:
         entry.close()
 
@@ -396,97 +582,6 @@ def connection_status():
         if entry.conn.get("id"):
             out.setdefault(entry.conn["id"], status)
     return out
-
-
-def _recv_more(entry, deadline):
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("timeout")
-    entry.sock.settimeout(remaining)
-    chunk = entry.sock.recv(4096)
-    if not chunk:
-        raise ConnectionError("closed")
-    entry.buf += chunk
-
-
-def _read_matching_frame(entry, conn, fc, tid, deadline):
-    """在长连接上读帧直到匹配当前请求；不匹配/垃圾帧丢弃继续等。
-    返回 (resp_frame, resp_pdu)。超时抛 TimeoutError（连接保持）。"""
-    unit = conn["unitId"]
-    garbage = 0
-
-    def flush_garbage():
-        nonlocal garbage
-        if garbage:
-            entry.log_discard("无法解析的垃圾数据 %d 字节（网关广播或其他协议数据）" % garbage,
-                              b"", conn)
-            garbage = 0
-
-    while True:
-        if conn["protocol"] == "rtu":
-            if len(entry.buf) < 2:
-                _recv_more(entry, deadline)
-                continue
-            runit, rfc = entry.buf[0], entry.buf[1]
-            base = rfc & 0x7F
-            if rfc & 0x80:
-                flen = 5
-            elif base in (1, 2, 3, 4):
-                if len(entry.buf) < 3:
-                    _recv_more(entry, deadline)
-                    continue
-                if entry.buf[2] > 250:
-                    del entry.buf[0]
-                    garbage += 1
-                    continue
-                flen = 3 + entry.buf[2] + 2
-            elif base in (5, 6, 15, 16):
-                flen = 8
-            else:
-                del entry.buf[0]
-                garbage += 1
-                continue
-            if len(entry.buf) < flen:
-                _recv_more(entry, deadline)
-                continue
-            frame = bytes(entry.buf[:flen])
-            if crc16(frame[:-2]) != frame[-2:]:
-                # CRC 不对：可能是广播帧错位，逐字节重新对齐，不动连接
-                del entry.buf[0]
-                garbage += 1
-                continue
-            del entry.buf[:flen]
-            flush_garbage()
-            if runit != unit or rfc not in (fc, fc | 0x80):
-                entry.log_discard(
-                    "RTU 帧 Unit %d/FC%02d 与请求 Unit %d/FC%02d 不匹配（可能是网关广播的其他设备数据）"
-                    % (runit, rfc, unit, fc), frame, conn)
-                continue
-            return frame, frame[1:-2]
-        else:
-            if len(entry.buf) < 7:
-                _recv_more(entry, deadline)
-                continue
-            rtid, pid, length, runit = struct.unpack(">HHHB", bytes(entry.buf[:7]))
-            if pid != 0 or length < 2 or length > 260:
-                del entry.buf[0]
-                garbage += 1
-                continue
-            if len(entry.buf) < 6 + length:
-                _recv_more(entry, deadline)
-                continue
-            frame = bytes(entry.buf[:6 + length])
-            del entry.buf[:6 + length]
-            flush_garbage()
-            resp_pdu = frame[7:]
-            rfc = resp_pdu[0] if resp_pdu else 0
-            if rtid != tid or runit != unit or rfc not in (fc, fc | 0x80):
-                entry.log_discard(
-                    "TCP 帧事务号 %d/Unit %d/FC%02d 与请求事务号 %d/Unit %d/FC%02d 不匹配"
-                    "（可能是网关广播的其他设备数据）"
-                    % (rtid, runit, rfc, tid, unit, fc), frame, conn)
-                continue
-            return frame, resp_pdu
 
 
 def master_test(raw_conn):
@@ -548,7 +643,14 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
                     % (label, conn["name"], conn["host"], conn["port"], e), **scope)
             return result
         dropped_before = entry.dropped
+        pending = None
         try:
+            if unit != 0:
+                pending = {"tid": tid, "unit": unit, "fc": fc, "conn": conn,
+                           "event": threading.Event(), "frame": None, "pdu": None,
+                           "error": ""}
+                with entry.io_lock:
+                    entry.pending = pending
             entry.sock.sendall(frame)
             if not poll:
                 log(["write", "frame"] if is_write else ["frame"],
@@ -563,8 +665,14 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
                 result["text"] = "广播写已发送到 %s:%d（Unit ID 0 从站不回响应）" % (conn["host"], conn["port"])
                 result["connState"] = entry.state
                 return result
-            deadline = time.monotonic() + conn["timeoutSec"]
-            resp_frame, resp_pdu = _read_matching_frame(entry, conn, fc, tid, deadline)
+            if not pending["event"].wait(conn["timeoutSec"]):
+                with entry.io_lock:
+                    if entry.pending is pending:
+                        entry.pending = None
+                raise TimeoutError("timeout")
+            if pending["error"]:
+                raise ConnectionError(pending["error"])
+            resp_frame, resp_pdu = pending["frame"], pending["pdu"]
             text, is_error, values = parse_response(fc, addr, resp_pdu)
             if not is_error:
                 now = time.time()
@@ -594,13 +702,19 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
             return result
         except ConnectionError as e:
             reason = "对方关闭了连接" if str(e) == "closed" else str(e)
-            entry.drop_connection(reason)
-            result["text"] = reason + "，已安排自动重连"
+            if entry.sock is not None:
+                entry.drop_connection(reason)
+            # sock 已空 = 读线程已处理断开并排了重连，不重复处理
+            result["text"] = reason + ("，已安排自动重连" if not entry.manual_off else "")
             result["error"] = True
             log("error", "%s %s：%s" % (label, conn["name"], result["text"]), hexs(frame), **scope)
             return result
         except OSError as e:
-            entry.drop_connection("发送/接收失败：%s" % e)
+            with entry.io_lock:
+                if pending is not None and entry.pending is pending:
+                    entry.pending = None
+            if entry.sock is not None:
+                entry.drop_connection("发送/接收失败：%s" % e)
             result["text"] = "发送/接收失败：%s，已安排自动重连" % e
             result["error"] = True
             log("error", "%s %s：%s" % (label, conn["name"], result["text"]), hexs(frame), **scope)

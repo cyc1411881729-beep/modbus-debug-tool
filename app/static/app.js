@@ -8,7 +8,7 @@ var AREA = {
 var AREAS = ["coil", "discrete", "holding", "input"];
 var LOG_LABEL = {conn: "连接", frame: "报文", write: "写入", error: "异常", system: "系统", config: "配置"};
 var S = {
-  cfg: null, values: {}, times: {}, masterTimes: {}, masterConns: {}, version: "", webPort: 0, webEngine: "", configFile: "", logFile: "",
+  cfg: null, values: {}, times: {}, masterTimes: {}, masterConns: {}, slaveConns: {}, showConns: false, version: "", webPort: 0, webEngine: "", configFile: "", logFile: "",
   portErrors: {}, running: true, slaveId: "", masterId: "", deviceKind: "slave", area: "coil",
   search: "", rangeStart: 0, editor: null, notice: "",
   logs: [], logSince: 0, logScope: {kind: "all", id: ""}, logFilter: "all",
@@ -28,6 +28,13 @@ function esc(s) {
 }
 function uid() { return Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4); }
 function clone(o) { return JSON.parse(JSON.stringify(o)); }
+function isEditingIn(el) {
+  // 输入框聚焦/编辑期间不重渲染该区域，避免手机键盘被刷新收起、输入丢失。
+  var ae = document.activeElement;
+  if (!ae || !el || !el.contains(ae)) return false;
+  var tag = (ae.tagName || "").toLowerCase();
+  return tag === "input" || tag === "textarea" || tag === "select";
+}
 function refAddr(area, addr) { var r = String(AREA[area].ref + addr); while (r.length < 5) r = "0" + r; return r; }
 function protocolLabel(p) { return p === "both" ? "TCP+RTU 双协议（自动识别）" : p === "rtu" ? "TCP 转 RTU（RTU over TCP）" : "标准 Modbus TCP"; }
 function areaCount(slave, area) { return slave[AREA[area].countKey]; }
@@ -72,6 +79,12 @@ function fmtPointTime(ts) {
   var sameDay = d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() &&
     d.getDate() === today.getDate();
   return sameDay ? hms : (pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + hms);
+}
+function fmtDuration(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  if (sec < 60) return sec + " 秒";
+  if (sec < 3600) return Math.floor(sec / 60) + " 分 " + (sec % 60) + " 秒";
+  return Math.floor(sec / 3600) + " 小时 " + Math.floor((sec % 3600) / 60) + " 分";
 }
 function pointTimesHtml(entry) {
   entry = entry || {};
@@ -179,6 +192,7 @@ function renderSlaveTabs() {
   $("masterSection").className = "card" + (isMaster ? "" : " hidden");
 }
 function renderSlaveCard() {
+  if (isEditingIn($("deviceCard"))) return;
   if (S.deviceKind === "master") {
     var m = curMaster();
     if (!m) { $("deviceCard").innerHTML = '<p class="empty">还没有主站设备，点「添加设备」选主站添加。</p>'; return; }
@@ -209,6 +223,8 @@ function renderSlaveCard() {
     '<span style="font-weight:700"><span class="led' + (S.running && S.pausedSlaves.indexOf(slave.id) < 0 ? " led-on" : "") + '"></span> ' + esc(slave.name) + "</span>" +
     '<span class="mono" style="font-size:14px">Unit ID ' + slave.unitId + " · TCP 端口 " + slave.port + "</span>" +
     '<span class="meta">' + protocolLabel(slave.protocol) + " · 主站连接：电脑的局域网 IP : " + slave.port + "，站号填 " + slave.unitId + "</span>" +
+    '<button type="button" class="btn" aria-expanded="' + S.showConns + '" data-action="toggle-conns">在线 ' +
+    ((S.slaveConns[slave.id] || []).length) + " 个连接 " + (S.showConns ? "▾" : "▸") + "</button>" +
     '<span style="margin-left:auto" class="flexwrap">' +
     '<button type="button" class="' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "btn-primary" : "btn") +
     '" data-action="pause-slave">' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "▶ 继续模拟" : "⏸ 暂停模拟") + "</button>" +
@@ -217,6 +233,20 @@ function renderSlaveCard() {
     '<button type="button" class="btn" data-action="edit-slave">编辑设备</button></span></div>';
   if (slave.port < 1024) {
     html += '<p class="warn-text">提示：' + slave.port + " 是特权端口，Linux/macOS 上运行可能要 sudo，或者把端口改成 1502 这类高端口（主站那边也要改一致）。</p>";
+  }
+  if (S.showConns) {
+    var conns = S.slaveConns[slave.id] || [];
+    html += '<div class="conn-list" style="margin-top:8px">';
+    if (!conns.length) {
+      html += '<p class="empty">当前没有主站连进来。主站连上后这里显示对方 IP:端口和连接时间。</p>';
+    } else {
+      html += conns.map(function (c) {
+        return '<p class="mono" style="font-size:13px;margin:4px 0">● ' + esc(c.peer) +
+          " · " + esc(c.protocol) + (c.unit != null ? " · 最近 Unit " + c.unit : "") +
+          " · 连接于 " + fmtPointTime(c.connectedAt) + " · 已连接 " + fmtDuration(c.durationSec) + "</p>";
+      }).join("");
+    }
+    html += "</div>";
   }
   var portErr = S.portErrors[String(slave.port)];
   if (portErr) html += '<p class="error-text" style="margin-top:8px">端口 ' + slave.port + " 监听失败：" + esc(portErr) + "</p>";
@@ -295,9 +325,7 @@ function pagerHtml(count, pageSize, kind) {
 }
 function renderPoints() {
   if (S.deviceKind === "master") return;
-  var ae = document.activeElement;
-  if (ae && ae.getAttribute && $("pointsBody").contains(ae) &&
-      ae.getAttribute("data-setting") === "local-value") return;
+  if (isEditingIn($("pointsBody")) || isEditingIn($("batchArea"))) return;
   var slave = curSlave();
   if (!slave) return;
   var area = S.area;
@@ -474,10 +502,7 @@ function masterPointCardHtml(master, area, addr, outside) {
 }
 function renderMaster() {
   if (S.deviceKind !== "master") return;
-  var ae = document.activeElement;
-  if (ae && ae.getAttribute && $("masterBody").contains(ae) &&
-      ["point-name", "point-interval", "point-decimals", "point-unit", "scan-start", "scan-count", "poll-interval", "write-value"]
-        .indexOf(ae.getAttribute("data-setting")) >= 0) return;
+  if (isEditingIn($("masterBody"))) return;
   var master = curMaster();
   if (!master) {
     $("masterBody").innerHTML = '<p class="empty">还没有主站设备，点「添加设备」选主站添加。</p>';
@@ -858,7 +883,7 @@ function deviceFormDefaults(deviceType, device) {
 function openDeviceEditor(deviceType, device) {
   S.editor = {type: "device", deviceType: deviceType, device: device, mode: "form",
     form: deviceFormDefaults(deviceType, device),
-    yaml: "", error: "", confirmDelete: false, loaded: false};
+    yaml: "", error: "", confirmDelete: false, loaded: false, testResult: ""};
   renderDeviceEditor();
 }
 function openSlaveEditor(slave) { openDeviceEditor("slave", slave); }
@@ -955,7 +980,10 @@ function renderDeviceEditor() {
       esc(ed.yaml) + "</textarea>";
   }
   if (ed.error) html += '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>";
+  if (ed.testResult) html += '<p class="' + (ed.testOk ? "desc" : "error-text") +
+    '" style="margin-top:8px" role="status">' + esc(ed.testResult) + "</p>";
   html += '<div class="flexwrap" style="margin-top:12px">' +
+    (!isMaster ? '<button type="button" class="btn" data-action="slave-test">测试连接（端口）</button>' : "") +
     '<button type="button" class="btn-primary" data-action="' + (ed.mode === "form" ? "save-device-form" : "save-device-yaml") + '">' +
     (device ? "保存设备" : "添加设备") + "</button>" +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
@@ -1212,6 +1240,9 @@ document.addEventListener("click", function (ev) {
   } else if (action === "page-next") {
     if (btn.getAttribute("data-kind") === "master") { S.masterPage += 1; renderMaster(); }
     else { S.rangeStart += 10; renderPoints(); }
+  } else if (action === "toggle-conns") {
+    S.showConns = !S.showConns;
+    renderSlaveCard();
   } else if (action === "pause-slave") {
     var paused = S.pausedSlaves.indexOf(slave.id) >= 0;
     api("/api/pause", {running: paused, slaveId: slave.id}).then(function (data) {
@@ -1384,6 +1415,32 @@ document.addEventListener("click", function (ev) {
     edMode.error = "";
     renderDeviceEditor();
     if (edMode.mode === "yaml") loadDeviceYaml();
+  } else if (action === "slave-test") {
+    var edTest = S.editor;
+    var testPort = null;
+    if (edTest.mode === "form") {
+      captureDeviceForm();
+      testPort = Number(edTest.form.port);
+    } else {
+      if ($("deviceYamlText")) edTest.yaml = $("deviceYamlText").value;
+      var mPort = /port\s*:\s*(\d+)/.exec(edTest.yaml || "");
+      testPort = mPort ? Number(mPort[1]) : null;
+    }
+    if (!testPort) { edTest.testOk = false; edTest.testResult = "先填监听端口再测试。"; renderDeviceEditor(); return; }
+    edTest.testResult = "正在测试端口 " + testPort + " …"; edTest.testOk = true;
+    renderDeviceEditor();
+    api("/api/slave-test", {port: testPort, existing_id: edTest.device ? edTest.device.id : null})
+      .then(function (data) {
+        if (S.editor !== edTest) return;
+        edTest.testOk = !!data.ok;
+        edTest.testResult = data.text;
+        renderDeviceEditor();
+      }).catch(function (e) {
+        if (S.editor !== edTest) return;
+        edTest.testOk = false;
+        edTest.testResult = "测试失败：" + e.message;
+        renderDeviceEditor();
+      });
   } else if (action === "save-device-form") {
     saveDeviceForm();
   } else if (action === "export-device-yaml-text" || action === "export-slave-yaml-text") {
@@ -1798,8 +1855,7 @@ $("btnExportAll").addEventListener("click", function () {
   setNotice("已导出整份配置 YAML（所有主从站及点位）。");
 });
 $("btnImportAll").addEventListener("click", openImportAll);
-function refreshState() {
-  return api("/api/state").then(function (data) {
+function applyState(data) {
     if (!S.cfgDirty) S.cfg = data.config;
     S.values = data.values || {};
     S.times = data.times || {};
@@ -1819,6 +1875,7 @@ function refreshState() {
     S.logFile = data.logFile;
     S.portErrors = data.portErrors || {};
     S.masterConns = data.masterConns || {};
+    S.slaveConns = data.slaveConns || {};
     S.running = data.running;
     if (!S.uiInit) {
       S.uiInit = true;
@@ -1830,12 +1887,40 @@ function refreshState() {
     if (!curSlave() && S.cfg.slaves[0]) S.slaveId = S.cfg.slaves[0].id;
     if (!curMaster() && S.cfg.masters[0]) S.masterId = S.cfg.masters[0].id;
     renderAll();
-  }).catch(function (e) {
+}
+function refreshState() {
+  return api("/api/state").then(applyState).catch(function (e) {
     $("saveStatus").textContent = "连接程序失败：" + e.message;
   });
 }
-refreshState().then(pollLogs);
-setInterval(refreshState, 1000);
-setInterval(pollLogs, 300);
+// 通讯方式：SSE 推送（/api/events）。后端状态变化/新日志主动推过来，
+// 前端不再定时轮询刷新整页；操作（保存/扫描/写入等）仍走 REST。
+// EventSource 断线会自动重连，重连后后端先推当前状态和最近日志补齐。
+function connectEvents() {
+  if (!window.EventSource) { refreshState().then(pollLogs); return; }
+  var es = new EventSource("/api/events");
+  es.addEventListener("state", function (ev) {
+    try { applyState(JSON.parse(ev.data)); } catch (e) {}
+  });
+  es.addEventListener("logs", function (ev) {
+    try {
+      var data = JSON.parse(ev.data);
+      S.logs = (data.entries || []).slice(-1500);
+      S.logSince = data.lastId || S.logSince;
+      renderLogs();
+    } catch (e) {}
+  });
+  es.addEventListener("log", function (ev) {
+    try {
+      var entry = JSON.parse(ev.data);
+      if (entry.id > S.logSince) {
+        S.logs = S.logs.concat([entry]).slice(-1500);
+        S.logSince = entry.id;
+        renderLogs();
+      }
+    } catch (e) {}
+  });
+}
+refreshState().then(function () { pollLogs(); connectEvents(); });
 setInterval(pollTick, 100);
 

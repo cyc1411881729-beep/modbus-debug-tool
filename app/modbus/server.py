@@ -2,6 +2,7 @@
 import socket
 import struct
 import threading
+import time
 
 from ..constants import AREA_LABEL, BIT_AREAS, EXCEPTION_TEXT
 from ..logs import log
@@ -20,6 +21,7 @@ class PortServer:
         self.protocol = protocol
         self.slaves_by_unit = {}
         self.conns = set()
+        self.conn_info = {}  # sock -> {ip, port, connected_at, protocol, unit}
         self.lock = threading.Lock()
         self.stopped = False
         self._started = False
@@ -73,6 +75,22 @@ class PortServer:
                 pass
         log("system", "Modbus 端口 %d 已停止监听" % self.port, port=self.port)
 
+    def connections_snapshot(self):
+        """当前在线连接列表：对方 IP/端口、连接时间、已连接时长、协议、最近 Unit。"""
+        now = time.time()
+        with self.lock:
+            infos = [dict(v) for v in self.conn_info.values()]
+        out = []
+        for info in infos:
+            out.append({"ip": info["ip"], "port": info["port"],
+                        "peer": "%s:%d" % (info["ip"], info["port"]),
+                        "connectedAt": info["connected_at"],
+                        "durationSec": max(0, int(now - info["connected_at"])),
+                        "protocol": info["protocol"] or self._proto_label(),
+                        "unit": info["unit"]})
+        out.sort(key=lambda x: x["connectedAt"])
+        return out
+
     def _accept_loop(self):
         while not self.stopped:
             try:
@@ -83,11 +101,21 @@ class PortServer:
                 break
             with self.lock:
                 self.conns.add(conn)
+                self.conn_info[conn] = {"ip": addr[0], "port": addr[1],
+                                        "connected_at": time.time(),
+                                        "protocol": "", "unit": None}
             threading.Thread(target=self._handle_client, args=(conn, addr),
                              daemon=True).start()
 
-    def _dispatch(self, unit, pdu, peer, raw_frame, proto=""):
+    def _dispatch(self, unit, pdu, peer, raw_frame, proto="", conn=None):
         fc = pdu[0] if pdu else 0
+        if conn is not None:
+            with self.lock:
+                info = self.conn_info.get(conn)
+                if info is not None:
+                    info["unit"] = unit
+                    if proto:
+                        info["protocol"] = proto
         is_write = fc in (5, 6, 15, 16)
         slave = self.slaves_by_unit.get(unit)
         log(["write", "frame"] if is_write else ["frame"],
@@ -171,6 +199,7 @@ class PortServer:
         finally:
             with self.lock:
                 self.conns.discard(conn)
+                self.conn_info.pop(conn, None)
             try:
                 conn.close()
             except OSError:
@@ -190,7 +219,7 @@ class PortServer:
             pdu = recv_exact(conn, length - 1)
             if pdu is None:
                 break
-            resp = self._dispatch(unit, pdu, peer, header + pdu)
+            resp = self._dispatch(unit, pdu, peer, header + pdu, proto="TCP", conn=conn)
             if resp is None:
                 continue
             frame = struct.pack(">HHHB", tid, pid, len(resp) + 1, unit) + resp
@@ -237,7 +266,7 @@ class PortServer:
                     log("error", "收到 CRC 不对的 RTU 报文来自 %s，丢弃不回包" % peer,
                         hexs(frame), port=self.port)
                     continue
-                resp = self._dispatch(unit, bytes([fc]), peer, frame)
+                resp = self._dispatch(unit, bytes([fc]), peer, frame, proto="RTU", conn=conn)
                 if resp is not None:
                     out = bytes([unit]) + resp
                     out += crc16(out)
@@ -248,7 +277,7 @@ class PortServer:
                     hexs(frame), port=self.port)
                 continue
             pdu = frame[1:-2]
-            resp = self._dispatch(unit, pdu, peer, frame)
+            resp = self._dispatch(unit, pdu, peer, frame, proto="RTU", conn=conn)
             if resp is None:
                 continue
             out = bytes([unit]) + resp
@@ -285,7 +314,7 @@ class PortServer:
             del buf[:consumed]
             if pdu is None:  # 垃圾字节
                 continue
-            resp = self._dispatch(unit, pdu, peer, frame, proto=proto)
+            resp = self._dispatch(unit, pdu, peer, frame, proto=proto, conn=conn)
             if resp is None:
                 continue
             if proto == "TCP":
