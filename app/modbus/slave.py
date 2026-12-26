@@ -43,6 +43,9 @@ class Slave:
             self.store[area] = [0] * int(cfg.get(COUNT_KEY[area], 0))
         self.points = {}
         self.behaviors = []
+        # 每点位最后修改/被读取时间（epoch 秒，None=还没有）；重启重置，不持久化
+        self.modified = {area: [None] * len(self.store[area]) for area in AREAS}
+        self.last_read = {area: [None] * len(self.store[area]) for area in AREAS}
         for p in points:
             area = p["area"]
             addr = int(p["address"])
@@ -50,9 +53,19 @@ class Slave:
                 continue
             self.points[(area, addr)] = p
             self.store[area][addr] = int(p.get("value", 0))
+            self.modified[area][addr] = time.time()
             if p.get("behavior", {}).get("kind", "static") != "static":
                 interval = float(p["behavior"].get("intervalSec", 5))
                 self.behaviors.append([p, time.monotonic() + interval])
+
+    def mark_modified(self, area, addr, ts=None):
+        # 调用方需持有 self.lock
+        if 0 <= addr < len(self.modified[area]):
+            self.modified[area][addr] = time.time() if ts is None else ts
+
+    def mark_read(self, area, addr, ts=None):
+        if 0 <= addr < len(self.last_read[area]):
+            self.last_read[area][addr] = time.time() if ts is None else ts
 
     def is_writable(self, area, addr):
         if not MASTER_WRITABLE[area]:
@@ -75,8 +88,11 @@ class Slave:
                 if kind == "sine":
                     lo, hi = int(b.get("min", 0)), int(b.get("max", 100))
                     mid, amp = (lo + hi) / 2.0, (hi - lo) / 2.0
-                    self.store[area][addr] = int(round(
+                    new_v = int(round(
                         mid + amp * math.sin(2 * math.pi * time.time() / interval)))
+                    if new_v != self.store[area][addr]:
+                        self.store[area][addr] = new_v
+                        self.mark_modified(area, addr)
                     continue
                 if now < due:
                     continue
@@ -86,11 +102,16 @@ class Slave:
                 step = int(b.get("step", 1))
                 if kind == "increment":
                     v = cur + step
-                    self.store[area][addr] = lo if v > hi else v
+                    new_v = lo if v > hi else v
                 elif kind == "decrement":
                     v = cur - step
-                    self.store[area][addr] = hi if v < lo else v
+                    new_v = hi if v < lo else v
                 elif kind == "random":
-                    self.store[area][addr] = random.randint(lo, max(lo, hi))
+                    new_v = random.randint(lo, max(lo, hi))
                 elif kind == "toggle":
-                    self.store[area][addr] = 0 if cur else 1
+                    new_v = 0 if cur else 1
+                else:
+                    continue
+                if new_v != cur:
+                    self.store[area][addr] = new_v
+                    self.mark_modified(area, addr)

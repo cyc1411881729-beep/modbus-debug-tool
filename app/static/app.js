@@ -8,7 +8,7 @@ var AREA = {
 var AREAS = ["coil", "discrete", "holding", "input"];
 var LOG_LABEL = {conn: "连接", frame: "报文", write: "写入", error: "异常", system: "系统", config: "配置"};
 var S = {
-  cfg: null, values: {}, version: "", webPort: 0, webEngine: "", configFile: "", logFile: "",
+  cfg: null, values: {}, times: {}, masterTimes: {}, version: "", webPort: 0, webEngine: "", configFile: "", logFile: "",
   portErrors: {}, running: true, slaveId: "", masterId: "", deviceKind: "slave", area: "coil",
   search: "", rangeStart: 0, editor: null, notice: "",
   logs: [], logSince: 0, logScope: {kind: "all", id: ""}, logFilter: "all",
@@ -61,6 +61,34 @@ function valueOf(slaveId, area, addr) {
   if (k in S.values) return S.values[k];
   var p = pointAt(slaveId, area, addr);
   return p ? p.value : 0;
+}
+function fmtPointTime(ts) {
+  if (!ts) return "—";
+  var d = new Date(ts * 1000);
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+  var hms = pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  var today = new Date();
+  var sameDay = d.getFullYear() === today.getFullYear() && d.getMonth() === today.getMonth() &&
+    d.getDate() === today.getDate();
+  return sameDay ? hms : (pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + hms);
+}
+function pointTimesHtml(entry) {
+  entry = entry || {};
+  return '<div class="pc-foot"><div>修改 ' + fmtPointTime(entry.modified) +
+    '</div><div>读取 ' + fmtPointTime(entry.read) + "</div></div>";
+}
+function slavePointTimes(slaveId, area, addr) {
+  return S.times[slaveId + ":" + area + ":" + addr] || {};
+}
+function masterPointTimes(master, area, addr) {
+  return S.masterTimes[master.id + ":" + area + ":" + addr] || {};
+}
+function markMasterPointTime(master, area, addr, kind) {
+  if (!master) return;
+  var k = master.id + ":" + area + ":" + addr;
+  var entry = S.masterTimes[k] || {modified: null, read: null};
+  entry[kind] = Date.now() / 1000;
+  S.masterTimes[k] = entry;
 }
 function setNotice(msg) {
   S.notice = msg;
@@ -207,30 +235,44 @@ function pointBadges(p) {
   if (p && p.behavior.kind !== "static") html += '<span class="badge-beh">' + esc(behaviorLabel(p.behavior)) + "</span>";
   return html;
 }
-function pointRowHtml(p, showArea) {
-  var v = valueOf(p.slaveId, p.area, p.address);
-  var bit = AREA[p.area].bit;
-  var html = '<div class="point-row"><span class="mono meta" style="font-size:14px">' +
-    (showArea ? AREA[p.area].label + " " : "") + p.address +
-    ' <span style="font-size:12px">(' + refAddr(p.area, p.address) + ')</span></span>' +
-    '<span style="min-width:96px;font-weight:500">' + esc(p.name || "未命名") + "</span>";
+function slavePointCardHtml(slave, area, addr, showArea) {
+  var p = pointAt(slave.id, area, addr);
+  var v = valueOf(slave.id, area, addr);
+  var bit = AREA[area].bit;
+  var html = '<div class="point-card' + (p ? "" : " undef") + '">' +
+    '<div class="pc-head">' + (bit ? '<span class="led' + (v ? " led-on" : "") + '"></span>' : "") +
+    '<span class="pc-addr">' + (showArea ? AREA[area].label + " " : "") + addr + "</span>" +
+    '<span class="pc-ref">(' + refAddr(area, addr) + ")</span>" +
+    '<button type="button" data-action="edit-point" data-area="' + area + '" data-addr="' + addr +
+    '" aria-label="编辑' + AREA[area].label + " " + addr +
+    '" style="margin-left:auto;background:none;border:0;color:var(--dim);text-decoration:underline;cursor:pointer;font-size:12px;padding:4px 8px">' +
+    (p ? "编辑" : "定义") + "</button></div>" +
+    '<div class="pc-name">' + esc(p && p.name ? p.name : "未定义") + "</div>";
   if (bit) {
-    html += '<button type="button" class="btn" data-action="toggle-bit" data-slave="' + esc(p.slaveId) +
-      '" data-area="' + p.area + '" data-addr="' + p.address + '" aria-label="切换 ' + esc(p.name || p.address) +
-      "，当前 " + (v ? "ON" : "OFF") + '"><span class="led' + (v ? " led-on" : "") + '"></span> ' + (v ? "ON" : "OFF") + "</button>";
+    html += '<div class="pc-value"><button type="button" class="btn" data-action="toggle-bit" data-slave="' +
+      esc(slave.id) + '" data-area="' + area + '" data-addr="' + addr + '" aria-label="切换' + AREA[area].label +
+      " " + addr + (p && p.name ? " " + esc(p.name) : "") + "，当前 " + (v ? "ON" : "OFF") + '">' +
+      '<span class="led' + (v ? " led-on" : "") + '"></span> ' + (v ? "ON" : "OFF") + "</button></div>";
   } else {
     var hex = v.toString(16).toUpperCase();
     while (hex.length < 4) hex = "0" + hex;
-    html += '<span class="bigval">' + v + '</span><span class="mono meta" style="font-size:12px">0x' + hex + "</span>" +
-      '<form data-form="local-set" data-slave="' + esc(p.slaveId) + '" data-area="' + p.area + '" data-addr="' + p.address +
-      '" class="flexwrap" style="gap:4px"><input name="v" type="number" min="0" max="65535" value="' + v +
-      '" aria-label="本地改值 ' + esc(p.name || p.address) + '" class="small-input" style="width:96px;padding:6px 8px">' +
+    html += '<div class="pc-value"><span class="bigval">' + v + '</span>' +
+      '<span class="mono meta" style="font-size:12px">0x' + hex + "</span></div>" +
+      '<form data-form="local-set" data-slave="' + esc(slave.id) + '" data-area="' + area + '" data-addr="' + addr +
+      '" class="pc-controls"><input name="v" type="number" min="0" max="65535" value="' + v +
+      '" aria-label="本地改值 ' + esc(p && p.name ? p.name : addr) +
+      '" class="small-input" style="width:96px;padding:6px 8px" data-setting="local-value">' +
       '<button type="submit" class="btn">改值</button></form>';
   }
-  html += "<span>" + pointBadges(p) + '</span>' +
-    '<button type="button" class="btn" style="margin-left:auto" data-action="edit-point" data-area="' + p.area +
-    '" data-addr="' + p.address + '">编辑</button></div>';
+  var badges = pointBadges(p);
+  if (badges) html += '<div class="pc-controls" style="font-size:12px">' + badges + "</div>";
+  html += pointTimesHtml(slavePointTimes(slave.id, area, addr)) + "</div>";
   return html;
+}
+function pointCardHtml(p, showArea) {
+  var slave = null;
+  S.cfg.slaves.forEach(function (x) { if (x.id === p.slaveId) slave = x; });
+  return slave ? slavePointCardHtml(slave, p.area, p.address, showArea) : "";
 }
 function pagerHtml(count, pageSize) {
   var start = S.rangeStart;
@@ -243,6 +285,9 @@ function pagerHtml(count, pageSize) {
 }
 function renderPoints() {
   if (S.deviceKind === "master") return;
+  var ae = document.activeElement;
+  if (ae && ae.getAttribute && $("pointsBody").contains(ae) &&
+      ae.getAttribute("data-setting") === "local-value") return;
   var slave = curSlave();
   if (!slave) return;
   var area = S.area;
@@ -250,9 +295,10 @@ function renderPoints() {
   $("pointsTitle").innerHTML = AREA[area].label +
     ' <span class="mono meta" style="font-size:14px;font-weight:400">地址 0~' + Math.max(0, count - 1) +
     "（" + refAddr(area, 0) + " 起）</span>";
-  $("pointsHint").textContent = AREA[area].bit
-    ? "点格子切换 ON/OFF（这是本地模拟改值）；带「只读」的点位，主站用 FC05/15 写会被拒绝。"
-    : "数值会按行为自动变化；本地可直接改值。带「只读」的寄存器，主站用 FC06/16 写会被拒绝。";
+  $("pointsHint").textContent = (AREA[area].bit
+    ? "点卡片按钮切换 ON/OFF（本地模拟改值）；带「只读」的点位，主站用 FC05/15 写会被拒绝。"
+    : "数值会按行为自动变化；卡片里可直接改值。带「只读」的寄存器，主站用 FC06/16 写会被拒绝。") +
+    "卡片下方是该点位的修改时间（值变化/被写入）和读取时间（最后被主站读到）。";
   var q = S.search.trim();
   var html = "";
   if (q) {
@@ -260,7 +306,11 @@ function renderPoints() {
       return p.slaveId === slave.id && (p.name.indexOf(q) >= 0 || String(p.address) === q);
     }).sort(function (a, b) { return a.area.localeCompare(b.area) || a.address - b.address; });
     if (!results.length) html = '<p class="empty">没找到匹配的已定义点位。</p>';
-    results.forEach(function (p) { html += pointRowHtml(p, true); });
+    else {
+      html += '<div class="point-grid">';
+      results.forEach(function (p) { html += pointCardHtml(p, true); });
+      html += "</div>";
+    }
     $("pointsBody").innerHTML = html;
     renderBatch();
     return;
@@ -269,43 +319,11 @@ function renderPoints() {
   if (S.rangeStart >= count && count > 0) S.rangeStart = 0;
   var addrs = [];
   for (var i = 0; i < pageSize; i++) if (S.rangeStart + i < count) addrs.push(S.rangeStart + i);
-  if (AREA[area].bit) {
-    html += '<div class="bit-grid">';
-    addrs.forEach(function (addr) {
-      var p = pointAt(slave.id, area, addr);
-      var v = valueOf(slave.id, area, addr);
-      html += '<div class="bit-cell' + (p ? "" : " undef") + '">' +
-        '<button type="button" class="bit-main" data-action="toggle-bit" data-slave="' + esc(slave.id) +
-        '" data-area="' + area + '" data-addr="' + addr + '" aria-label="切换' + AREA[area].label + " " + addr +
-        (p && p.name ? " " + esc(p.name) : "") + "，当前 " + (v ? "ON" : "OFF") + '">' +
-        '<span class="led' + (v ? " led-on" : "") + '"></span> <span class="mono" style="font-weight:700">' + addr + "</span>" +
-        '<span class="mono" style="float:right;font-weight:700;color:' + (v ? "var(--accent)" : "var(--dim)") + '">' + (v ? "ON" : "OFF") + "</span>" +
-        '<span style="display:block;min-height:20px;margin-top:4px;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' +
-        esc(p && p.name ? p.name : "未定义") + "</span></button>" +
-        '<span style="display:flex;align-items:center;gap:4px;font-size:12px;margin-top:4px">' + pointBadges(p) +
-        '<button type="button" data-action="edit-point" data-area="' + area + '" data-addr="' + addr +
-        '" aria-label="编辑' + AREA[area].label + " " + addr +
-        '" style="margin-left:auto;background:none;border:0;color:var(--dim);text-decoration:underline;cursor:pointer;font-size:12px;padding:4px 8px">' +
-        (p ? "编辑" : "定义") + "</button></span></div>";
-    });
-    html += "</div>";
-    if (count === 0) html += '<p class="empty">这个区数量是 0，在「编辑设备」里改四区数量，或新增点位时会自动扩。</p>';
-    if (count > pageSize) html += pagerHtml(count, pageSize);
+  if (count === 0) {
+    html += '<p class="empty">这个区数量是 0，在「编辑设备」里改四区数量，或新增点位时会自动扩。</p>';
   } else {
-    var defined = S.cfg.points.filter(function (p) { return p.slaveId === slave.id && p.area === area; })
-      .sort(function (a, b) { return a.address - b.address; });
-    if (!defined.length) {
-      html += '<p class="empty">还没有定义' + AREA[area].label + "点位。未定义地址读出来都是 0；点「新增点位」或在下面地址一览里点一个地址来定义。</p>";
-    }
-    defined.forEach(function (p) { html += pointRowHtml(p, false); });
-    html += '<h3 style="margin-top:16px;font-size:14px;color:var(--dim)">地址一览（点任意地址定义/编辑，未定义读 0）</h3><div class="reg-grid">';
-    addrs.forEach(function (addr) {
-      var p = pointAt(slave.id, area, addr);
-      var v = valueOf(slave.id, area, addr);
-      html += '<button type="button" class="reg-cell' + (p ? " defined" : "") + '" data-action="edit-point" data-area="' +
-        area + '" data-addr="' + addr + '" aria-label="地址 ' + addr + "，当前值 " + v + (p ? "，" + esc(p.name) : "，未定义") +
-        '">' + addr + "<b>" + v + "</b></button>";
-    });
+    html += '<div class="point-grid">';
+    addrs.forEach(function (addr) { html += slavePointCardHtml(slave, area, addr, false); });
     html += "</div>";
     if (count > pageSize) html += pagerHtml(count, pageSize);
   }
@@ -350,66 +368,70 @@ function masterPointValue(master, area, addr) {
   if (res && res.error && addr >= res.start && addr < res.start + master.scan[area].count) return {error: res.error};
   return null;
 }
-function masterPointRowHtml(master, area, addr, outside) {
+function masterPointCardHtml(master, area, addr, outside) {
   var w = watchAt(master, area, addr);
   var local = localPointForMaster(master, area, addr);
   var name = w && w.name ? w.name : "";
   var got = masterPointValue(master, area, addr);
   var bit = AREA[area].bit;
-  var html = '<div class="point-row master-point-row"><span class="mono meta" style="font-size:14px">' + addr +
-    ' <span style="font-size:12px">(' + refAddr(area, addr) + ")</span>" +
-    (outside ? ' <span class="badge-beh">范围外</span>' : "") + "</span>" +
+  var html = '<div class="point-card' + (w ? "" : " undef") + '">' +
+    '<div class="pc-head">' + (bit ? '<span class="led' + (got && got.value ? " led-on" : "") + '"></span>' : "") +
+    '<span class="pc-addr">' + addr + '</span><span class="pc-ref">(' + refAddr(area, addr) + ")</span>" +
+    (outside ? '<span class="badge-beh">范围外</span>' : "") + "</div>" +
     '<input type="text" maxlength="60" value="' + esc(name) + '" placeholder="' +
     esc(local && local.name ? local.name : "点位名称") + '" aria-label="' + AREA[area].label + " " + addr +
     ' 名称" class="small-input point-name" data-setting="point-name" data-area="' + area + '" data-addr="' + addr + '">';
   if (bit) {
-    html += '<span><span class="led' + (got && got.value ? " led-on" : "") + '"></span> ' +
-      '<span class="mono" style="font-weight:700">' + (got ? (got.error ? "—" : got.value ? "ON" : "OFF") : "未读") + "</span></span>";
+    html += '<div class="pc-value"><span class="led' + (got && got.value ? " led-on" : "") + '"></span>' +
+      '<span class="mono" style="font-weight:700;font-size:18px">' +
+      (got ? (got.error ? "—" : got.value ? "ON" : "OFF") : "未读") + "</span>";
     if (AREA[area].writable) {
       if (got && !got.error) {
         html += '<button type="button" class="btn" data-action="scan-write-coil" data-addr="' + addr +
           '" data-value="' + (got.value ? 0 : 1) + '" aria-label="写线圈 ' + addr + "，当前 " +
           (got.value ? "ON" : "OFF") + '">切到 ' + (got.value ? "OFF" : "ON") + "</button>";
       } else {
-        html += '<span class="flexwrap" style="gap:4px">' +
-          '<button type="button" class="btn" data-action="scan-write-coil" data-addr="' + addr + '" data-value="1">写 ON</button>' +
-          '<button type="button" class="btn" data-action="scan-write-coil" data-addr="' + addr + '" data-value="0">写 OFF</button></span>';
+        html += '<button type="button" class="btn" data-action="scan-write-coil" data-addr="' + addr + '" data-value="1">写 ON</button>' +
+          '<button type="button" class="btn" data-action="scan-write-coil" data-addr="' + addr + '" data-value="0">写 OFF</button>';
       }
     }
+    html += "</div>";
   } else {
     var hex = got && !got.error ? got.value.toString(16).toUpperCase() : "";
     while (hex && hex.length < 4) hex = "0" + hex;
-    html += '<span class="bigval">' + (got ? (got.error ? "—" : got.value) : "未读") + "</span>" +
-      (hex ? '<span class="mono meta" style="font-size:12px">0x' + hex + "</span>" : "");
+    html += '<div class="pc-value"><span class="bigval">' + (got ? (got.error ? "—" : got.value) : "未读") + "</span>" +
+      (hex ? '<span class="mono meta" style="font-size:12px">0x' + hex + "</span>" : "") + "</div>";
     if (AREA[area].writable) {
-      html += '<form data-form="scan-write-holding" data-addr="' + addr + '" class="flexwrap" style="gap:4px">' +
+      html += '<form data-form="scan-write-holding" data-addr="' + addr + '" class="pc-controls">' +
         '<input name="wv" type="number" min="0" max="65535" value="' + (got && !got.error ? got.value : 0) +
-        '" aria-label="写入保持寄存器 ' + addr + ' 的值" class="small-input" style="width:96px;padding:6px 8px">' +
+        '" aria-label="写入保持寄存器 ' + addr + ' 的值" class="small-input" style="width:96px;padding:6px 8px" data-setting="write-value">' +
         '<button type="submit" class="btn">写入</button></form>';
     }
   }
-  if (local && !local.writable && AREA[area].writable) html += '<span class="badge-ro">只读</span>';
-  if (got && got.error) html += '<span class="error-text">' + esc(got.error) + "</span>";
-  html += '<span style="margin-left:auto" class="flexwrap">' +
+  if (local && !local.writable && AREA[area].writable) {
+    html += '<div class="pc-controls"><span class="badge-ro">只读</span></div>';
+  }
+  if (got && got.error) html += '<p class="error-text">' + esc(got.error) + "</p>";
+  html += '<div class="pc-controls">' +
     '<label class="meta" style="display:flex;align-items:center;gap:4px;font-size:14px">' +
     '<input type="checkbox" style="width:20px;height:20px" ' + (w && w.enabled !== false ? "checked " : "") +
     'aria-label="监视' + AREA[area].label + " " + addr + '" data-setting="point-watch" data-area="' + area +
     '" data-addr="' + addr + '">监视</label>' +
     '<label class="meta" style="display:flex;align-items:center;gap:4px;font-size:14px">间隔 ms' +
     '<input type="number" min="0" max="3600000" step="100" value="' + (w ? w.pollIntervalMs : 0) +
-    '" aria-label="' + AREA[area].label + " " + addr + ' 轮询间隔毫秒，0 跟随全局" class="small-input" style="width:96px;padding:6px 8px" ' +
+    '" aria-label="' + AREA[area].label + " " + addr + ' 轮询间隔毫秒，0 跟随全局" class="small-input" style="width:88px;padding:6px 8px" ' +
     'data-setting="point-interval" data-area="' + area + '" data-addr="' + addr + '"></label>' +
     '<button type="button" class="btn" data-action="point-read" data-area="' + area + '" data-addr="' + addr + '">读一次</button>' +
     (w ? '<button type="button" class="btn" data-action="watch-delete" data-id="' + esc(w.id) +
       '" aria-label="清除' + AREA[area].label + " " + addr + ' 的名称和监视设定">清除设定</button>' : "") +
-    "</span></div>";
+    "</div>" + pointTimesHtml(masterPointTimes(master, area, addr)) + "</div>";
   return html;
 }
 function renderMaster() {
   if (S.deviceKind !== "master") return;
   var ae = document.activeElement;
   if (ae && ae.getAttribute && $("masterBody").contains(ae) &&
-      ["point-name", "point-interval", "scan-start", "scan-count", "poll-interval"]
+      ["point-name", "point-interval", "scan-start", "scan-count", "poll-interval", "write-value"]
         .indexOf(ae.getAttribute("data-setting")) >= 0) return;
   var master = curMaster();
   if (!master) {
@@ -439,14 +461,14 @@ function renderMaster() {
       ? '<span class="meta" style="font-size:12px;padding-bottom:8px">' + esc(res.atText || "") + " 读到 " + res.values.length + " 点</span>"
       : "") +
     '</div><p class="desc">' + (AREA[area].writable
-      ? "下方每个点位可单独命名、设定/写入；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。"
-      : "只读区：下方每个点位可单独命名；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。") + "</p>";
+      ? "下方每张卡片可单独命名、设定/写入；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。卡片下方是修改时间（成功写入）和读取时间（成功读到）。"
+      : "只读区：下方每张卡片可单独命名；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。卡片下方是修改/读取时间。") + "</p>";
   if (res && res.error) html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
-  html += '<div style="margin-top:4px">';
-  for (var i = 0; i < range.count; i++) html += masterPointRowHtml(master, area, range.start + i, false);
+  html += '<div class="point-grid">';
+  for (var i = 0; i < range.count; i++) html += masterPointCardHtml(master, area, range.start + i, false);
   master.watch.forEach(function (w) {
     if (w.area === area && (w.address < range.start || w.address >= range.start + range.count)) {
-      html += masterPointRowHtml(master, area, w.address, true);
+      html += masterPointCardHtml(master, area, w.address, true);
     }
   });
   html += "</div>" +
@@ -509,6 +531,11 @@ function scanArea(area, fromPoll) {
         start: range.start, values: data.values || [],
         error: data.error ? data.text : "", atText: nowText()
       };
+      if (!data.error) {
+        (data.values || []).forEach(function (_v, i) {
+          markMasterPointTime(master, area, range.start + i, "read");
+        });
+      }
       if (!fromPoll) {
         S.masterResult = {req: data.requestHex || "—", resp: data.responseHex || "—", text: data.text, error: data.error};
       }
@@ -534,6 +561,7 @@ function readWatch(w, fromPoll) {
         ? {error: data.text || "读取失败"}
         : {value: data.values && data.values.length ? data.values[0] : 0};
       if (!data.error) {
+        markMasterPointTime(master, w.area, w.address, "read");
         var res = S.scanResults[w.area];
         if (res && !res.error && w.address >= res.start && w.address < res.start + res.values.length) {
           res.values[w.address - res.start] = S.watchValues[w.id].value;
@@ -559,6 +587,7 @@ function writeCard(area, address, value) {
     .then(function (data) {
       S.masterResult = {req: data.requestHex || "—", resp: data.responseHex || "—", text: data.text, error: data.error};
       if (!data.error) {
+        markMasterPointTime(master, area, address, "modified");
         var res = S.scanResults[area];
         if (res && address >= res.start && address < res.start + res.values.length) {
           res.values[address - res.start] = area === "coil" ? (value ? 1 : 0) : value;
@@ -1648,6 +1677,16 @@ function refreshState() {
   return api("/api/state").then(function (data) {
     if (!S.cfgDirty) S.cfg = data.config;
     S.values = data.values || {};
+    S.times = data.times || {};
+    var serverMasterTimes = data.masterTimes || {};
+    Object.keys(serverMasterTimes).forEach(function (k) {
+      var local = S.masterTimes[k] || {modified: null, read: null};
+      var remote = serverMasterTimes[k] || {};
+      S.masterTimes[k] = {
+        modified: Math.max(local.modified || 0, remote.modified || 0) || null,
+        read: Math.max(local.read || 0, remote.read || 0) || null
+      };
+    });
     S.version = data.version;
     S.webPort = data.webPort;
     S.webEngine = data.webEngine;

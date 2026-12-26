@@ -32,18 +32,19 @@ button,select,input:not([type=checkbox],[type=radio]){min-height:36px}
 .area-btn[aria-pressed=true]{border-color:var(--accent);background:var(--surface2)}
 .area-btn b{display:block;font-size:14px}
 .area-btn span{display:block;font-size:12px;color:var(--dim)}
-.bit-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}
-@media (min-width:640px){.bit-grid{grid-template-columns:repeat(4,1fr)}}
-@media (min-width:1024px){.bit-grid{grid-template-columns:repeat(6,1fr)}}
-.bit-cell{border:1px solid var(--border);border-radius:8px;padding:8px;background:var(--surface2)}
-.bit-cell.undef{border-style:dashed;background:transparent}
+.point-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:8px;margin-top:12px}
+.point-card{border:1px solid var(--border);border-radius:8px;padding:8px;background:var(--surface2);display:flex;flex-direction:column;gap:6px;min-width:0}
+.point-card.undef{border-style:dashed;background:transparent}
+.point-card .pc-head{display:flex;align-items:center;gap:6px}
+.point-card .pc-addr{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:700}
+.point-card .pc-ref{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--dim)}
+.point-card .pc-name{font-size:14px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:20px}
+.point-card .pc-value{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-height:36px}
+.point-card .bigval{font-size:22px}
+.point-card .pc-controls{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.point-card .pc-foot{margin-top:auto;border-top:1px solid var(--border);padding-top:6px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--dim);line-height:1.6}
+.point-card .point-name{width:100%}
 .bit-main{display:block;width:100%;text-align:left;background:none;border:0;padding:0;cursor:pointer;color:var(--text)}
-.reg-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-top:8px}
-@media (min-width:640px){.reg-grid{grid-template-columns:repeat(5,1fr)}}
-@media (min-width:1024px){.reg-grid{grid-template-columns:repeat(10,1fr)}}
-.reg-cell{border:1px solid var(--border);border-radius:6px;padding:6px 4px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--dim);background:transparent;cursor:pointer}
-.reg-cell.defined{border-color:var(--accent);background:var(--surface2)}
-.reg-cell b{display:block;font-size:14px;color:var(--text)}
 .point-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 0;border-bottom:1px solid var(--border)}
 .point-row:last-child{border-bottom:0}
 .bigval{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:24px;font-weight:700}
@@ -87,17 +88,4 @@ footer{margin-top:20px;font-size:13px;color:var(--dim);line-height:1.6}
 .batch-box{background:var(--surface2);border-radius:8px;padding:12px;margin-top:16px}
 .scan-card{border-top:1px solid var(--border);padding-top:12px;margin-top:16px}
 .scan-area{border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:12px;margin-top:12px}
-.scan-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-top:8px}
-@media (min-width:640px){.scan-grid{grid-template-columns:repeat(4,1fr)}}
-@media (min-width:1024px){.scan-grid{grid-template-columns:repeat(6,1fr)}}
-.scan-cell{border:1px solid var(--border);border-radius:6px;padding:6px 8px;background:var(--surface2);text-align:left;width:100%;color:var(--text)}
-button.scan-cell{cursor:pointer}
-.scan-cell.selected{border-color:var(--accent)}
-.scan-cell .addr{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12px;color:var(--dim)}
-.scan-cell .val{float:right;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;font-weight:700}
-.scan-cell .nm{display:block;min-height:16px;font-size:12px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
 .small-input{width:96px;border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:8px 12px}
-.watch-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:8px 0;border-bottom:1px solid var(--border)}
-.watch-row:last-child{border-bottom:0}
-.point-name{width:160px;padding:6px 8px}
-.master-point-row .bigval{font-size:20px}

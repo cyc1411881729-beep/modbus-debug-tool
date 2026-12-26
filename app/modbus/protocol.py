@@ -1,5 +1,6 @@
 """协议编解码：CRC、PDU 处理、报文摘要。"""
 import struct
+import time
 
 from ..constants import AREA_LABEL, FC_AREA
 
@@ -40,7 +41,9 @@ def handle_pdu(slave, pdu):
             if qty < 1 or qty > 2000 or addr + qty > len(store[area]):
                 return exception_pdu(fc, 2)
             data = bytearray((qty + 7) // 8)
+            now = time.time()
             for i in range(qty):
+                slave.mark_read(area, addr + i, now)
                 if store[area][addr + i]:
                     data[i // 8] |= 1 << (i % 8)
             return bytes([fc, len(data)]) + bytes(data)
@@ -51,6 +54,9 @@ def handle_pdu(slave, pdu):
             area = "holding" if fc == 3 else "input"
             if qty < 1 or qty > 125 or addr + qty > len(store[area]):
                 return exception_pdu(fc, 2)
+            now = time.time()
+            for i in range(qty):
+                slave.mark_read(area, addr + i, now)
             body = b"".join(struct.pack(">H", store[area][addr + i] & 0xFFFF)
                             for i in range(qty))
             return bytes([fc, len(body)]) + body
@@ -65,6 +71,7 @@ def handle_pdu(slave, pdu):
             if not slave.is_writable("coil", addr):
                 return exception_pdu(fc, 2)
             store["coil"][addr] = 1 if raw == 0xFF00 else 0
+            slave.mark_modified("coil", addr)
             return pdu[:5]
         if fc == 6:
             if len(pdu) != 5:
@@ -75,6 +82,7 @@ def handle_pdu(slave, pdu):
             if not slave.is_writable("holding", addr):
                 return exception_pdu(fc, 2)
             store["holding"][addr] = value
+            slave.mark_modified("holding", addr)
             return pdu[:5]
         if fc == 15:
             if len(pdu) < 6:
@@ -89,8 +97,10 @@ def handle_pdu(slave, pdu):
             for i in range(qty):
                 if not slave.is_writable("coil", addr + i):
                     return exception_pdu(fc, 2)
+            now = time.time()
             for i in range(qty):
                 store["coil"][addr + i] = (pdu[6 + i // 8] >> (i % 8)) & 1
+                slave.mark_modified("coil", addr + i, now)
             return bytes([fc]) + pdu[1:5]
         if fc == 16:
             if len(pdu) < 6:
@@ -105,9 +115,11 @@ def handle_pdu(slave, pdu):
             for i in range(qty):
                 if not slave.is_writable("holding", addr + i):
                     return exception_pdu(fc, 2)
+            now = time.time()
             for i in range(qty):
                 store["holding"][addr + i] = struct.unpack(
                     ">H", pdu[6 + i * 2:8 + i * 2])[0]
+                slave.mark_modified("holding", addr + i, now)
             return bytes([fc]) + pdu[1:5]
         return exception_pdu(fc, 1)
 

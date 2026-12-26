@@ -8,7 +8,7 @@ import time
 from ..config.model import _num, _safe_name
 from ..constants import AREA_LABEL, AREA_READ_FC, AREAS, BIT_AREAS, EXCEPTION_TEXT, FC_AREA
 from ..logs import log
-from .protocol import crc16, hexs, pdu_summary
+from .protocol import crc16, hexs, pdu_summary, write_targets
 
 _manager = None
 
@@ -17,6 +17,25 @@ def set_manager(manager):
     """注入管理器，用于把主站日志归属到本机从站。"""
     global _manager
     _manager = manager
+
+
+# 主站每点位最后修改（成功写入）/读取（成功读到）时间：key=(master_id, area, addr)
+_point_times = {}
+_point_times_lock = threading.Lock()
+
+
+def _mark_point_time(master_id, area, addr, kind, ts=None):
+    if not master_id:
+        return
+    with _point_times_lock:
+        entry = _point_times.setdefault((master_id, area, addr),
+                                        {"modified": None, "read": None})
+        entry[kind] = time.time() if ts is None else ts
+
+
+def point_times_snapshot():
+    with _point_times_lock:
+        return {"%s:%s:%d" % k: dict(v) for k, v in _point_times.items()}
 
 
 _tid_counter = [0]
@@ -243,6 +262,9 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
                 % (label, conn["name"], conn["host"], conn["port"], unit, pdu_summary(pdu)),
                 hexs(frame), **scope)
         if unit == 0:
+            now = time.time()
+            for area, taddr, _v in write_targets(pdu):
+                _mark_point_time(conn.get("id"), area, taddr, "modified", now)
             result["responseHex"] = "—（广播无响应）"
             result["text"] = "广播写已发送到 %s:%d（Unit ID 0 从站不回响应）" % (conn["host"], conn["port"])
             return result
@@ -285,6 +307,15 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
             if runit != unit:
                 notes.append("响应 Unit ID %d 和请求 %d 不一致" % (runit, unit))
         text, is_error, values = parse_response(fc, addr, resp_pdu)
+        if not is_error:
+            now = time.time()
+            if fc in (1, 2, 3, 4):
+                qty = struct.unpack(">H", pdu[3:5])[0] if len(pdu) >= 5 else len(values)
+                for i in range(min(qty, len(values))):
+                    _mark_point_time(conn.get("id"), FC_AREA[fc], addr + i, "read", now)
+            elif is_write:
+                for area, taddr, _v in write_targets(pdu):
+                    _mark_point_time(conn.get("id"), area, taddr, "modified", now)
         if notes:
             text += "（" + "；".join(notes) + "）"
             is_error = True

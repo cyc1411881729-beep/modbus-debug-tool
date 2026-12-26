@@ -126,6 +126,15 @@ class Manager:
                             old_p = old.points.get((area, addr))
                             if old_p is None or old_p.get("value") != p.get("value"):
                                 slave.store[area][addr] = int(p.get("value", 0))
+                        # 修改/读取时间随从站保留（配置保存不重置），新点位以创建时间计
+                        for area in AREAS:
+                            n = min(len(old.modified[area]), len(slave.modified[area]))
+                            slave.modified[area][:n] = old.modified[area][:n]
+                            slave.last_read[area][:n] = old.last_read[area][:n]
+                        for (area, addr), p in slave.points.items():
+                            old_p = old.points.get((area, addr))
+                            if old_p is None or old_p.get("value") != p.get("value"):
+                                slave.mark_modified(area, addr)
                     old_due = {}
                     for p, due in old.behaviors:
                         old_due[p["id"]] = (p.get("behavior"), due)
@@ -204,6 +213,7 @@ class Manager:
     def state(self):
         with self.lock:
             values = {}
+            times = {}
             total = 0
             for slave in self.slaves.values():
                 with slave.lock:
@@ -214,6 +224,12 @@ class Manager:
                             if v and (area, addr) not in slave.points and total < 10000:
                                 values["%s:%s:%d" % (slave.id, area, addr)] = v
                                 total += 1
+                            modified = slave.modified[area][addr]
+                            last_read = slave.last_read[area][addr]
+                            if modified is not None or last_read is not None:
+                                times["%s:%s:%d" % (slave.id, area, addr)] = {
+                                    "modified": modified, "read": last_read}
+            from .master import point_times_snapshot
             return {
                 "version": PROGRAM_VERSION,
                 "webPort": self.web_port,
@@ -221,6 +237,8 @@ class Manager:
                 "running": self.running,
                 "config": self.config,
                 "values": values,
+                "times": times,
+                "masterTimes": point_times_snapshot(),
                 "configFile": self.config_path,
                 "logFile": logs_module.LOGGER.path if logs_module.LOGGER else "",
                 "portErrors": {str(k): v for k, v in self.port_errors.items()},
@@ -238,6 +256,7 @@ class Manager:
             old = slave.store[area][addr]
             value = (1 if value else 0) if area in BIT_AREAS else max(0, min(65535, int(value)))
             slave.store[area][addr] = value
+            slave.mark_modified(area, addr)
         point = slave.points.get((area, addr))
         name = "（%s）" % point["name"] if point and point.get("name") else ""
         fmt = (lambda v: "ON" if v else "OFF") if area in BIT_AREAS else str
@@ -250,9 +269,15 @@ class Manager:
         with self.lock:
             for slave in self.slaves.values():
                 with slave.lock:
+                    now_ts = time.time()
                     for area in AREAS:
+                        for addr, v in enumerate(slave.store[area]):
+                            if v:
+                                slave.mark_modified(area, addr, now_ts)
                         slave.store[area] = [0] * len(slave.store[area])
                     for (area, addr), p in slave.points.items():
+                        if slave.store[area][addr] != int(p.get("value", 0)):
+                            slave.mark_modified(area, addr, now_ts)
                         slave.store[area][addr] = int(p.get("value", 0))
                     now = time.monotonic()
                     for item in slave.behaviors:
