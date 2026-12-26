@@ -11,8 +11,8 @@ from .config.yamlio import yaml_dump
 from .default_config import EMBEDDED_CONFIG
 from . import logs as logs_module
 from .logs import log
-from .modbus.master import (master_connection, master_exchange, master_scan,
-                             master_test, master_write)
+from .modbus.master import (master_connection, master_exchange, master_read_points,
+                             master_scan, master_test, master_write)
 
 STATIC_DIR = Path(__file__).parent / "static"
 
@@ -47,7 +47,7 @@ def master_template_yaml(port=502):
     header = (
         "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
         "# host/port/unit_id 是要连接的从站地址；protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU\n"
-        "# scan 是 四区扫描范围；poll_interval_ms 全局轮询间隔；watch 指定点位各自间隔（0=跟随全局）\n"
+        "# scan 是四区扫描范围；poll_interval_ms 开始轮询间隔（默认 0）；watch 是点位设置（名称/小数点/单位/各自间隔，点位没设按开始间隔，都为 0 不轮询）\n"
         "# watch 还可设 decimals 小数点（显示=原始/10^decimals，如 250 显示 25.0）和 unit 单位\n"
     )
     return header + yaml_dump({"device": {
@@ -58,7 +58,7 @@ def master_template_yaml(port=502):
         "unit_id": 1,
         "protocol": "tcp",
         "timeout_sec": 3,
-        "poll_interval_ms": 1000,
+        "poll_interval_ms": 0,
         "scan": {"coil": {"start": 0, "count": 24}, "discrete": {"start": 0, "count": 16},
                  "holding": {"start": 0, "count": 20}, "input": {"start": 0, "count": 20}},
         "watch": [{"area": "holding", "address": 10, "name": "产量计数器", "poll_interval_ms": 0,
@@ -140,6 +140,12 @@ def create_app(manager):
         count: int = 10
         poll: bool = False
 
+    class MasterReadPointsRequest(BaseModel):
+        conn: dict[str, Any]
+        area: str
+        addresses: list[int] = []
+        poll: bool = False
+
     class MasterWriteRequest(BaseModel):
         conn: dict[str, Any]
         area: str
@@ -181,7 +187,7 @@ def create_app(manager):
             config_to_yaml(manager.config), media_type="text/yaml; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="modbus_config.yaml"'})
 
-    @app.get("/api/masters.yaml", summary="导出主站连接 YAML（含扫描/轮询/监视点）")
+    @app.get("/api/masters.yaml", summary="导出主站连接 YAML（含扫描/轮询/点位设置）")
     def api_masters_yaml_export():
         return PlainTextResponse(
             masters_to_yaml(manager.config["masters"]),
@@ -372,7 +378,7 @@ def create_app(manager):
                     raise ValueError("要编辑的主站设备不存在了，刷新页面再试")
             if existing is not None:
                 master["id"] = existing["id"]
-                # YAML 没写扫描/监视点时保留原设置，避免编辑连接参数清掉调试界面状态
+                # YAML 没写扫描/点位设置时保留原设置，避免编辑连接参数清掉调试界面状态
                 if "scan" not in req.yaml:
                     master["scan"] = existing["scan"]
                 if "watch" not in req.yaml:
@@ -409,7 +415,7 @@ def create_app(manager):
             if imported:
                 current["ui"]["masterId"] = imported[0]["id"]
             cfg, warnings = manager.apply_config(current, quiet=True)
-            log("config", "已%s导入 %d 个主站连接（含扫描/轮询/监视点设置）"
+            log("config", "已%s导入 %d 个主站连接（含扫描/轮询/点位设置设置）"
                 % ("替换" if req.mode == "replace" else "追加", len(imported)),
                 master_id=imported[0]["id"] if imported else None)
             return {"ok": True, "config": cfg, "warnings": warnings}
@@ -468,6 +474,11 @@ def create_app(manager):
     @app.post("/api/master/scan", summary="主站调试：扫描一个区域")
     def api_master_scan(req: MasterScanRequest):
         return master_scan(req.conn, req.area, req.start, req.count, poll=req.poll)
+
+    @app.post("/api/master/read-points",
+              summary="主站调试：一次请求读多个点位（同间隔轮询合并）")
+    def api_master_read_points(req: MasterReadPointsRequest):
+        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll)
 
     @app.post("/api/master/write", summary="主站调试：写线圈/保持寄存器")
     def api_master_write(req: MasterWriteRequest):

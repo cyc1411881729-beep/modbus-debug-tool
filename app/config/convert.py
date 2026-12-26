@@ -59,12 +59,11 @@ def master_to_yaml(m):
         "unit_id": m["unitId"],
         "protocol": m["protocol"],
         "timeout_sec": timeout,
-        "poll_interval_ms": m.get("pollIntervalMs", 1000),
+        "poll_interval_ms": m.get("pollIntervalMs", 0),
         "scan": {a: {"start": m["scan"][a]["start"], "count": m["scan"][a]["count"]}
                  for a in AREAS},
         "watch": [{"area": w["area"], "address": w["address"], "name": w.get("name", ""),
                    "poll_interval_ms": w.get("pollIntervalMs", 0),
-                   "enabled": w.get("enabled", True) is not False,
                    "decimals": w.get("decimals", 0),
                    "unit": w.get("unit", "")} for w in m.get("watch", [])],
     }
@@ -89,8 +88,8 @@ def device_to_yaml(slave, points):
 
 
 def masters_to_yaml(masters):
-    header = ("# 主站调试连接导出（YAML）：含扫描范围、轮询间隔和监视点位\n"
-              "# poll_interval_ms: 全局轮询间隔（毫秒）；监视点位的 poll_interval_ms 为 0 表示跟随全局\n")
+    header = ("# 主站调试连接导出（YAML）：含扫描范围、轮询间隔和点位设置\n"
+              "# poll_interval_ms: 开始轮询间隔（毫秒，默认 0）；点位 poll_interval_ms 没设/为 0 时按它，两者都为 0 该点位不轮询\n")
     return header + yaml_dump({"masters": [master_to_yaml(m) for m in masters]})
 
 
@@ -174,7 +173,7 @@ def _master_from_yaml(raw):
                           "area": area, "address": w.get("address", 0),
                           "name": w.get("name", ""),
                           "pollIntervalMs": _pick(w, "poll_interval_ms", "pollIntervalMs") or 0,
-                          "enabled": _pick(w, "enabled", "watch_enabled") is not False,
+                          # 旧配置的 enabled/watch_enabled 兼容读取但忽略：不再有监视开关
                           "decimals": _pick(w, "decimals", "decimal_places", "小数点") or 0,
                           "unit": w.get("unit", "")})
     return {
@@ -186,7 +185,8 @@ def _master_from_yaml(raw):
         "unitId": _pick(m, "unit_id", "unitId", "unit") if _pick(m, "unit_id", "unitId", "unit") is not None else 1,
         "protocol": m.get("protocol", "tcp"),
         "timeoutSec": _pick(m, "timeout_sec", "timeoutSec") or 3,
-        "pollIntervalMs": _pick(m, "poll_interval_ms", "pollIntervalMs") or 1000,
+        "pollIntervalMs": (_pick(m, "poll_interval_ms", "pollIntervalMs")
+                           if _pick(m, "poll_interval_ms", "pollIntervalMs") is not None else 0),
         "scan": scan,
         "watch": watch,
     }

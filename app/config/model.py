@@ -39,6 +39,11 @@ def _num(v, fallback, lo, hi):
     return min(hi, max(lo, n))
 
 
+def _poll_ms(v):
+    ms = int(round(_num(v, 0, 0, 3600000)))
+    return 200 if 0 < ms < 200 else ms
+
+
 def default_scan():
     return {"coil": {"start": 0, "count": 24}, "discrete": {"start": 0, "count": 16},
             "holding": {"start": 0, "count": 20}, "input": {"start": 0, "count": 20}}
@@ -46,7 +51,7 @@ def default_scan():
 
 def default_master():
     return {"id": "master-1", "name": "本机从站", "host": "127.0.0.1", "port": 502,
-            "unitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 1000,
+            "unitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 0,
             "scan": default_scan(),
             "watch": [{"id": "watch-1", "area": "holding", "address": 10,
                        "name": "产量计数器", "pollIntervalMs": 0},
@@ -84,7 +89,6 @@ def sanitize_master(m, seen_ids):
                 "address": address,
                 "name": _safe_name(w.get("name"), ""),
                 "pollIntervalMs": int(round(_num(w.get("pollIntervalMs"), 0, 0, 3600000))),
-                "enabled": w.get("enabled") is not False,
                 # 小数点：显示值 = 原始值 / 10^decimals（如 250 -> 25.0），写入反算
                 "decimals": int(round(_num(w.get("decimals"), 0, 0, 6))),
                 "unit": _safe_name(w.get("unit"), "")[:16],
@@ -97,7 +101,8 @@ def sanitize_master(m, seen_ids):
         "unitId": int(round(_num(m.get("unitId"), 1, 0, 247))),
         "protocol": "rtu" if m.get("protocol") == "rtu" else "tcp",
         "timeoutSec": _num(m.get("timeoutSec"), 3, 0.5, 30),
-        "pollIntervalMs": int(round(_num(m.get("pollIntervalMs"), 1000, 200, 3600000))),
+        # 开始轮询间隔：默认 0（只按点位自己的间隔；点位没设且这里也是 0 就不轮询）
+        "pollIntervalMs": _poll_ms(m.get("pollIntervalMs")),
         "scan": scan,
         "watch": watch,
     }

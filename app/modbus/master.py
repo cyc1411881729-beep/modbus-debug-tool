@@ -606,7 +606,7 @@ def master_test(raw_conn):
             "error": False, "connState": state}
 
 
-def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
+def master_transact(raw_conn, fc, addr, pdu, label, poll=False, detail=""):
     """在长连接上发送一帧并等匹配响应。不匹配的广播/垃圾帧丢弃继续等；
     超时只算本次请求失败、连接保持；连接断开则自动重连（退避）。
     返回 requestHex/responseHex/text/error/values/connState/dropped。"""
@@ -654,8 +654,9 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
             entry.sock.sendall(frame)
             if not poll:
                 log(["write", "frame"] if is_write else ["frame"],
-                    "%s 发送 %s %s:%d Unit %d %s"
-                    % (label, conn["name"], conn["host"], conn["port"], unit, pdu_summary(pdu)),
+                    "%s 发送 %s %s:%d Unit %d %s%s"
+                    % (label, conn["name"], conn["host"], conn["port"], unit, pdu_summary(pdu),
+                       ("（%s）" % detail) if detail else ""),
                     hexs(frame), **scope)
             if unit == 0:
                 now = time.time()
@@ -689,7 +690,8 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
             result["values"] = values
             # 收到消息就打印：轮询响应也立即记日志，不等下一周期
             log(["error", "frame"] if is_error else ["frame"],
-                "%s 收到响应 %s FC%02d：%s" % (label, conn["name"], fc, text),
+                "%s 收到响应 %s FC%02d：%s%s" % (label, conn["name"], fc, text,
+                                                 ("（%s）" % detail) if detail else ""),
                 hexs(resp_frame), **scope)
             return result
         except (socket.timeout, TimeoutError):
@@ -750,6 +752,61 @@ def master_scan(raw_conn, area, start, count, poll=False):
     result["start"] = start
     result["count"] = count
     return result
+
+
+def master_read_points(raw_conn, area, addresses, poll=False):
+    """一次请求读多个点位（同间隔轮询合并用）。
+
+    地址排序去重后分段：相邻点位间隔不大（寄存器 ≤32、位 ≤256）且整段
+    不超过协议上限（寄存器 125、位 2000）时合并成一次批量读请求，
+    中间地址一并读回但只取需要的点位，不会错位；间隔太大自动分段，
+    避免读到网关未映射的地址整段报错。日志注明一次请求读了几个点位。
+    """
+    if area not in AREAS:
+        raise ValueError("区域不对")
+    addrs = sorted({int(a) for a in (addresses or [])})
+    if not addrs:
+        raise ValueError("没有要读的点位")
+    if addrs[0] < 0 or addrs[-1] > 65535:
+        raise ValueError("地址要在 0~65535")
+    max_qty = 2000 if area in BIT_AREAS else 125
+    max_gap = 256 if area in BIT_AREAS else 32
+    segments = []  # [(start, [addr, ...]), ...]
+    for a in addrs:
+        if segments:
+            start, pts = segments[-1]
+            if a - pts[-1] - 1 <= max_gap and a - start + 1 <= max_qty:
+                pts.append(a)
+                continue
+        segments.append((a, [a]))
+    fc = AREA_READ_FC[area]
+    values = {}
+    requests, responses, texts, errors = [], [], [], []
+    for start, pts in segments:
+        count = pts[-1] - start + 1
+        pdu = struct.pack(">BHH", fc, start, count)
+        detail = ("一次请求读 %d 个%s点位（地址 %s）"
+                  % (len(pts), AREA_LABEL[area], ",".join(str(p) for p in pts))
+                  if len(pts) > 1 else "")
+        result = master_transact(raw_conn, fc, start, pdu,
+                                 "主站合并轮询" if len(pts) > 1 else "主站读取",
+                                 poll=poll, detail=detail)
+        requests.append(result["requestHex"])
+        responses.append(result["responseHex"])
+        texts.append(result["text"])
+        if result["error"]:
+            errors.append(result["text"])
+        else:
+            for a in pts:
+                idx = a - start
+                if idx < len(result["values"]):
+                    values[str(a)] = result["values"][idx]
+    return {"values": values, "area": area, "addresses": addrs,
+            "segments": [{"start": s, "count": pts[-1] - s + 1, "points": pts}
+                         for s, pts in segments],
+            "requestHex": " | ".join(r for r in requests if r),
+            "responseHex": " | ".join(r for r in responses if r),
+            "text": "；".join(texts), "error": bool(errors)}
 
 
 def master_write(raw_conn, area, address, value):

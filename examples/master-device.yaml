@@ -7,7 +7,7 @@ device:
   unit_id: 3
   protocol: tcp        # tcp=标准 Modbus TCP，rtu=TCP 转 RTU
   timeout_sec: 3
-  poll_interval_ms: 1000
+  poll_interval_ms: 0
   scan:
     coil: {start: 0, count: 24}
     discrete: {start: 0, count: 16}
