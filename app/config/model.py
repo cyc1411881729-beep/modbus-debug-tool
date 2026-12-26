@@ -85,6 +85,9 @@ def sanitize_master(m, seen_ids):
                 "name": _safe_name(w.get("name"), ""),
                 "pollIntervalMs": int(round(_num(w.get("pollIntervalMs"), 0, 0, 3600000))),
                 "enabled": w.get("enabled") is not False,
+                # 小数点：显示值 = 原始值 / 10^decimals（如 250 -> 25.0），写入反算
+                "decimals": int(round(_num(w.get("decimals"), 0, 0, 6))),
+                "unit": _safe_name(w.get("unit"), "")[:16],
             })
     return {
         "id": _safe_id(m.get("id"), seen_ids),

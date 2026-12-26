@@ -156,27 +156,6 @@ def parse_response(fc, addr, pdu):
     return "响应已收到（%d 字节）" % len(pdu), False, []
 
 
-class _Reader:
-    def __init__(self, sock, deadline):
-        self.sock = sock
-        self.deadline = deadline
-        self.buf = bytearray()
-
-    def read_exact(self, n):
-        while len(self.buf) < n:
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("timeout")
-            self.sock.settimeout(remaining)
-            chunk = self.sock.recv(n - len(self.buf))
-            if not chunk:
-                raise ConnectionError("closed")
-            self.buf += chunk
-        out = bytes(self.buf[:n])
-        del self.buf[:n]
-        return out
-
-
 def _connect(conn):
     try:
         return socket.create_connection((conn["host"], conn["port"]),
@@ -199,31 +178,348 @@ def _log_scope(conn):
             "port": conn["port"]}
 
 
+# ------------------------------------------------------------- 长连接池
+# 长连接按 IP:端口(+协议) 复用：扫描/轮询/写入/测试连接共用同一条 TCP
+# 连接，不再每次请求新建。同一个网关 IP:端口下挂多个 485 从站时，可建
+# 多个主站设备（不同 Unit ID）共享这条物理连接，请求在连接锁上串行排队，
+# 按事务号/Unit ID 匹配响应，各设备点位/扫描/日志独立。断线后按退避
+# 自动重连（后台线程 + 下次请求触发）。
+# 对方是网关时，连接上会广播其他设备（A/B）的轮询响应：事务号/Unit ID/
+# 功能码与当前请求不匹配的帧直接丢弃并继续等匹配响应，不断开连接。
+
+_BACKOFF = (1, 2, 5, 10, 30)
+
+
+class _LongConn:
+    def __init__(self, key, conn):
+        self.key = key
+        self.conn = conn
+        self.fingerprint = self._fp(conn)
+        self.sock = None
+        self.buf = bytearray()
+        self.lock = threading.Lock()
+        self.state = "disconnected"  # connected / reconnecting / disconnected
+        self.failures = 0
+        self.next_retry = 0.0
+        self.connect_count = 0
+        self.dropped = 0
+        self.last_error = ""
+        self.closed = False
+        self.master_ids = set()
+        self._reconnecting = False
+        self._discard_log_at = 0.0
+        self._discard_suppressed = 0
+
+    @staticmethod
+    def _fp(conn):
+        # 物理连接只看 IP:端口+协议；Unit ID 是设备属性，不进连接指纹，
+        # 这样同网关下不同 Unit 的主站设备共享同一条长连接。
+        return (conn["host"], conn["port"], conn["protocol"])
+
+    def update(self, conn):
+        """登记使用这条连接的设备。调用方须持 lock。"""
+        if conn.get("id"):
+            self.master_ids.add(conn["id"])
+        self.conn = conn
+
+    def _close_locked(self, reason=""):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+            self.buf = bytearray()
+            log("conn", "主站长连接下线 %s:%d（%s，共 %d 个主站设备共用）%s"
+                % (self.conn["host"], self.conn["port"],
+                   "TCP 转 RTU" if self.conn["protocol"] == "rtu" else "标准 Modbus TCP",
+                   max(1, len(self.master_ids)),
+                   ("（%s）" % reason) if reason else ""),
+                **_log_scope(self.conn))
+        if self.state == "connected":
+            self.state = "disconnected"
+
+    def _schedule_retry_locked(self, error_text):
+        self.failures += 1
+        delay = _BACKOFF[min(self.failures - 1, len(_BACKOFF) - 1)]
+        self.next_retry = time.monotonic() + delay
+        self.state = "reconnecting"
+        self.last_error = error_text
+        self._start_reconnect_thread()
+        return delay
+
+    def _start_reconnect_thread(self):
+        if self._reconnecting or self.closed:
+            return
+        self._reconnecting = True
+        threading.Thread(target=self._reconnect_loop, daemon=True,
+                         name="master-reconnect-%s" % self.key).start()
+
+    def _reconnect_loop(self):
+        try:
+            while not self.closed:
+                with self.lock:
+                    if self.sock is not None or self.closed:
+                        return
+                    wait = self.next_retry - time.monotonic()
+                if wait > 0:
+                    time.sleep(min(wait, 1.0))
+                    continue
+                with self.lock:
+                    if self.sock is not None or self.closed:
+                        return
+                    try:
+                        self._connect_locked()
+                        return
+                    except ConnectionError:
+                        continue  # 已排下一次退避，循环等待
+        finally:
+            self._reconnecting = False
+
+    def _connect_locked(self):
+        try:
+            sock = _connect(self.conn)
+        except ConnectionError as e:
+            delay = self._schedule_retry_locked(str(e))
+            log("conn", "主站长连接 %s %s:%d 连接失败：%s；%ds 后自动重连"
+                % (self.conn["name"], self.conn["host"], self.conn["port"], e, delay),
+                **_log_scope(self.conn))
+            raise
+        sock.settimeout(self.conn["timeoutSec"])
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.sock = sock
+        self.buf = bytearray()
+        self.state = "connected"
+        self.failures = 0
+        self.next_retry = 0.0
+        self.last_error = ""
+        self.connect_count += 1
+        log("conn", "主站长连接上线 -> %s:%d（%s，第 %d 次连接，同 IP:端口的不同 Unit 设备共用）"
+            % (self.conn["host"], self.conn["port"],
+               "TCP 转 RTU" if self.conn["protocol"] == "rtu" else "标准 Modbus TCP",
+               self.connect_count), **_log_scope(self.conn))
+
+    def ensure_connected(self, force=False):
+        """调用方须持 lock。force=True（手动操作）不等退避立即试。"""
+        if self.sock is not None:
+            return
+        if not force and time.monotonic() < self.next_retry:
+            wait = max(1, int(round(self.next_retry - time.monotonic())))
+            raise ConnectionError("长连接断开重连中（%s），约 %ds 后自动重连"
+                                  % (self.last_error or "对方无响应", wait))
+        self._connect_locked()
+
+    def drop_connection(self, reason):
+        """发送/接收出错：关连接、排自动重连。调用方须持 lock。"""
+        self._close_locked(reason)
+        delay = self._schedule_retry_locked(reason)
+        log("conn", "主站长连接 %s 已断开（%s），%ds 后自动重连"
+            % (self.conn["name"], reason, delay), **_log_scope(self.conn))
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._close_locked("设备已删除或参数变更")
+            self.state = "disconnected"
+
+    def log_discard(self, reason, frame, conn=None):
+        """丢弃不匹配帧记日志（限流：每秒最多一条，其余合并计数）。"""
+        self.dropped += 1
+        now = time.monotonic()
+        if now - self._discard_log_at < 1.0:
+            self._discard_suppressed += 1
+            return
+        extra = ""
+        if self._discard_suppressed:
+            extra = "（期间另丢弃 %d 帧）" % self._discard_suppressed
+            self._discard_suppressed = 0
+        self._discard_log_at = now
+        who = conn or self.conn
+        log("frame", "主站 %s（Unit %d）丢弃不匹配数据：%s%s（连接保持，继续等待匹配响应）"
+            % (who["name"], who["unitId"], reason, extra), hexs(frame), **_log_scope(who))
+
+    def status(self):
+        return {"state": self.state, "host": self.conn["host"],
+                "port": self.conn["port"],
+                "protocol": self.conn["protocol"],
+                "connectCount": self.connect_count, "dropped": self.dropped,
+                "lastError": self.last_error}
+
+
+_pool = {}
+_pool_lock = threading.Lock()
+
+
+def _pool_entry(conn):
+    # 按 IP:端口+协议共享物理连接（网关下多个 Unit 设备共用一条）
+    key = "%s:%d:%s" % (conn["host"].lower(), conn["port"], conn["protocol"])
+    with _pool_lock:
+        entry = _pool.get(key)
+        if entry is None or entry.closed:
+            entry = _LongConn(key, conn)
+            _pool[key] = entry
+        return entry
+
+
+def sync_pool(masters):
+    """配置保存后调用：登记各主站设备用的共享连接，
+    关掉已没有任何设备使用的长连接。"""
+    wanted = {}  # endpoint key -> {master ids}
+    for m in masters or []:
+        try:
+            conn = sanitize_conn(m)
+        except ValueError:
+            continue
+        key = "%s:%d:%s" % (conn["host"].lower(), conn["port"], conn["protocol"])
+        wanted.setdefault(key, set())
+        if conn.get("id"):
+            wanted[key].add(conn["id"])
+    with _pool_lock:
+        stale = [k for k in _pool if k not in wanted]
+        entries = [_pool.pop(k) for k in stale]
+        for k, ids in wanted.items():
+            entry = _pool.get(k)
+            if entry is not None:
+                entry.master_ids = set(ids)
+    for entry in entries:
+        entry.close()
+
+
+def connection_status():
+    """按主站设备 id 返回状态；同 IP:端口的多个设备共享同一连接状态。"""
+    out = {}
+    with _pool_lock:
+        entries = list(_pool.values())
+    for entry in entries:
+        status = entry.status()
+        status["sharedDevices"] = max(1, len(entry.master_ids))
+        for mid in entry.master_ids:
+            out[mid] = status
+        if entry.conn.get("id"):
+            out.setdefault(entry.conn["id"], status)
+    return out
+
+
+def _recv_more(entry, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("timeout")
+    entry.sock.settimeout(remaining)
+    chunk = entry.sock.recv(4096)
+    if not chunk:
+        raise ConnectionError("closed")
+    entry.buf += chunk
+
+
+def _read_matching_frame(entry, conn, fc, tid, deadline):
+    """在长连接上读帧直到匹配当前请求；不匹配/垃圾帧丢弃继续等。
+    返回 (resp_frame, resp_pdu)。超时抛 TimeoutError（连接保持）。"""
+    unit = conn["unitId"]
+    garbage = 0
+
+    def flush_garbage():
+        nonlocal garbage
+        if garbage:
+            entry.log_discard("无法解析的垃圾数据 %d 字节（网关广播或其他协议数据）" % garbage,
+                              b"", conn)
+            garbage = 0
+
+    while True:
+        if conn["protocol"] == "rtu":
+            if len(entry.buf) < 2:
+                _recv_more(entry, deadline)
+                continue
+            runit, rfc = entry.buf[0], entry.buf[1]
+            base = rfc & 0x7F
+            if rfc & 0x80:
+                flen = 5
+            elif base in (1, 2, 3, 4):
+                if len(entry.buf) < 3:
+                    _recv_more(entry, deadline)
+                    continue
+                if entry.buf[2] > 250:
+                    del entry.buf[0]
+                    garbage += 1
+                    continue
+                flen = 3 + entry.buf[2] + 2
+            elif base in (5, 6, 15, 16):
+                flen = 8
+            else:
+                del entry.buf[0]
+                garbage += 1
+                continue
+            if len(entry.buf) < flen:
+                _recv_more(entry, deadline)
+                continue
+            frame = bytes(entry.buf[:flen])
+            if crc16(frame[:-2]) != frame[-2:]:
+                # CRC 不对：可能是广播帧错位，逐字节重新对齐，不动连接
+                del entry.buf[0]
+                garbage += 1
+                continue
+            del entry.buf[:flen]
+            flush_garbage()
+            if runit != unit or rfc not in (fc, fc | 0x80):
+                entry.log_discard(
+                    "RTU 帧 Unit %d/FC%02d 与请求 Unit %d/FC%02d 不匹配（可能是网关广播的其他设备数据）"
+                    % (runit, rfc, unit, fc), frame, conn)
+                continue
+            return frame, frame[1:-2]
+        else:
+            if len(entry.buf) < 7:
+                _recv_more(entry, deadline)
+                continue
+            rtid, pid, length, runit = struct.unpack(">HHHB", bytes(entry.buf[:7]))
+            if pid != 0 or length < 2 or length > 260:
+                del entry.buf[0]
+                garbage += 1
+                continue
+            if len(entry.buf) < 6 + length:
+                _recv_more(entry, deadline)
+                continue
+            frame = bytes(entry.buf[:6 + length])
+            del entry.buf[:6 + length]
+            flush_garbage()
+            resp_pdu = frame[7:]
+            rfc = resp_pdu[0] if resp_pdu else 0
+            if rtid != tid or runit != unit or rfc not in (fc, fc | 0x80):
+                entry.log_discard(
+                    "TCP 帧事务号 %d/Unit %d/FC%02d 与请求事务号 %d/Unit %d/FC%02d 不匹配"
+                    "（可能是网关广播的其他设备数据）"
+                    % (rtid, runit, rfc, tid, unit, fc), frame, conn)
+                continue
+            return frame, resp_pdu
+
+
 def master_test(raw_conn):
     conn = sanitize_conn(raw_conn)
-    scope = _log_scope(conn)
+    entry = _pool_entry(conn)
     started = time.monotonic()
-    try:
-        sock = _connect(conn)
-    except ConnectionError as e:
-        log("error", "主站调试 测试连接 %s %s:%d 失败：%s"
-            % (conn["name"], conn["host"], conn["port"], e), **scope)
-        return {"text": str(e), "error": True}
-    ms = int((time.monotonic() - started) * 1000)
-    sock.close()
-    log("conn", "主站调试 测试连接 %s %s:%d 成功（%d ms）"
-        % (conn["name"], conn["host"], conn["port"], ms), **scope)
-    return {"text": "连接成功：%s:%d 可以连通（%d ms）。协议 %s，Unit ID %d，发送读写再确认从站响应。"
+    with entry.lock:
+        entry.update(conn)
+        try:
+            entry.ensure_connected(force=True)
+        except ConnectionError as e:
+            return {"text": str(e), "error": True, "connState": entry.state}
+        ms = int((time.monotonic() - started) * 1000)
+        state = entry.state
+    log("conn", "主站调试 测试连接 %s %s:%d 成功（长连接保持，%d ms）"
+        % (conn["name"], conn["host"], conn["port"], ms), **_log_scope(conn))
+    return {"text": "连接成功：%s:%d 长连接已建立并保持（%d ms）。协议 %s，Unit ID %d，"
+                    "扫描/轮询/写入都复用这条连接。"
             % (conn["host"], conn["port"], ms,
                "TCP 转 RTU" if conn["protocol"] == "rtu" else "标准 Modbus TCP",
                conn["unitId"]),
-            "error": False}
+            "error": False, "connState": state}
 
 
 def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
-    """Send one PDU and read the response. Returns a result dict with
-    requestHex/responseHex/text/error/values. Polling successes stay out
-    of the log; errors always log, tagged with master/slave ids."""
+    """在长连接上发送一帧并等匹配响应。不匹配的广播/垃圾帧丢弃继续等；
+    超时只算本次请求失败、连接保持；连接断开则自动重连（退避）。
+    返回 requestHex/responseHex/text/error/values/connState/dropped。"""
     conn = sanitize_conn(raw_conn)
     scope = _log_scope(conn)
     unit = conn["unitId"]
@@ -234,7 +530,7 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
     else:
         frame = struct.pack(">HHHB", tid, 0, len(pdu) + 1, unit) + pdu
     result = {"requestHex": hexs(frame), "responseHex": "", "text": "",
-              "error": False, "values": []}
+              "error": False, "values": [], "connState": "disconnected", "dropped": 0}
     is_write = fc in (5, 6, 15, 16)
     if unit == 0 and not is_write:
         result["requestHex"] = ""
@@ -242,117 +538,81 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False):
         result["error"] = True
         log("error", "%s %s：%s" % (label, conn["name"], result["text"]), **scope)
         return result
-    try:
-        sock = _connect(conn)
-    except ConnectionError as e:
-        result["text"] = str(e)
-        result["error"] = True
-        log("error", "%s 连接 %s %s:%d 失败：%s"
-            % (label, conn["name"], conn["host"], conn["port"], e), **scope)
-        return result
-    if not poll:
-        log("conn", "%s 上线 %s -> %s:%d Unit %d（%s）"
-            % (label, conn["name"], conn["host"], conn["port"], unit,
-               "TCP 转 RTU" if conn["protocol"] == "rtu" else "标准 Modbus TCP"), **scope)
-    try:
-        sock.sendall(frame)
-        if not poll:
-            log(["write", "frame"] if is_write else ["frame"],
-                "%s 发送 %s %s:%d Unit %d %s"
-                % (label, conn["name"], conn["host"], conn["port"], unit, pdu_summary(pdu)),
-                hexs(frame), **scope)
-        if unit == 0:
-            now = time.time()
-            for area, taddr, _v in write_targets(pdu):
-                _mark_point_time(conn.get("id"), area, taddr, "modified", now)
-            result["responseHex"] = "—（广播无响应）"
-            result["text"] = "广播写已发送到 %s:%d（Unit ID 0 从站不回响应）" % (conn["host"], conn["port"])
+    entry = _pool_entry(conn)
+    with entry.lock:
+        entry.update(conn)
+        try:
+            entry.ensure_connected(force=not poll)
+        except ConnectionError as e:
+            result["text"] = str(e)
+            result["error"] = True
+            result["connState"] = entry.state
+            result["dropped"] = entry.dropped
+            if not poll:
+                log("error", "%s 连接 %s %s:%d 失败：%s"
+                    % (label, conn["name"], conn["host"], conn["port"], e), **scope)
             return result
-        deadline = time.monotonic() + conn["timeoutSec"]
-        reader = _Reader(sock, deadline)
-        notes = []
-        if conn["protocol"] == "rtu":
-            head = reader.read_exact(2)
-            runit, rfc = head[0], head[1]
-            if rfc & 0x80:
-                rest = reader.read_exact(3)
-                resp_frame = head + rest
-                resp_pdu = resp_frame[1:-2]
-            elif rfc in (1, 2, 3, 4):
-                bc = reader.read_exact(1)
-                rest = reader.read_exact(bc[0] + 2)
-                resp_frame = head + bc + rest
-                resp_pdu = resp_frame[1:-2]
-            elif rfc in (5, 6, 15, 16):
-                rest = reader.read_exact(6)
-                resp_frame = head + rest
-                resp_pdu = resp_frame[1:-2]
-            else:
-                resp_frame = head + bytes(reader.buf)
-                resp_pdu = resp_frame[1:]
-                notes.append("响应功能码 FC%02d 不认识" % rfc)
-            if len(resp_frame) >= 4 and crc16(resp_frame[:-2]) != resp_frame[-2:]:
-                notes.append("响应 CRC 校验不对")
-            if runit != unit:
-                notes.append("响应 Unit ID %d 和请求 %d 不一致" % (runit, unit))
-        else:
-            header = reader.read_exact(7)
-            rtid, _pid, length, runit = struct.unpack(">HHHB", header)
-            if length < 2 or length > 260:
-                raise ConnectionError("响应 MBAP 长度异常（len=%d），对方可能不是标准 Modbus TCP，检查协议选择" % length)
-            resp_pdu = reader.read_exact(length - 1)
-            resp_frame = header + resp_pdu
-            if rtid != tid:
-                notes.append("响应事务 ID %d 和请求 %d 不一致" % (rtid, tid))
-            if runit != unit:
-                notes.append("响应 Unit ID %d 和请求 %d 不一致" % (runit, unit))
-        text, is_error, values = parse_response(fc, addr, resp_pdu)
-        if not is_error:
-            now = time.time()
-            if fc in (1, 2, 3, 4):
-                qty = struct.unpack(">H", pdu[3:5])[0] if len(pdu) >= 5 else len(values)
-                for i in range(min(qty, len(values))):
-                    _mark_point_time(conn.get("id"), FC_AREA[fc], addr + i, "read", now)
-            elif is_write:
+        dropped_before = entry.dropped
+        try:
+            entry.sock.sendall(frame)
+            if not poll:
+                log(["write", "frame"] if is_write else ["frame"],
+                    "%s 发送 %s %s:%d Unit %d %s"
+                    % (label, conn["name"], conn["host"], conn["port"], unit, pdu_summary(pdu)),
+                    hexs(frame), **scope)
+            if unit == 0:
+                now = time.time()
                 for area, taddr, _v in write_targets(pdu):
                     _mark_point_time(conn.get("id"), area, taddr, "modified", now)
-        if notes:
-            text += "（" + "；".join(notes) + "）"
-            is_error = True
-        result["responseHex"] = hexs(resp_frame)
-        result["text"] = text
-        result["error"] = is_error
-        result["values"] = values
-        if is_error or not poll:
-            log(["error", "frame"] if is_error else ["frame"],
-                "%s 响应 %s FC%02d：%s" % (label, conn["name"], fc, text),
-                hexs(resp_frame), **scope)
-        return result
-    except (socket.timeout, TimeoutError):
-        result["text"] = ("超时：%ss 内没收到响应（检查 IP/端口/Unit ID/协议是否选对，"
-                          "标准 TCP 和 TCP 转 RTU 不能混用）" % conn["timeoutSec"])
-        result["error"] = True
-        log("error", "%s %s %s:%d 超时无响应" % (label, conn["name"], conn["host"], conn["port"]),
-            hexs(frame), **scope)
-        return result
-    except ConnectionError as e:
-        result["text"] = str(e) if str(e) != "closed" else "对方关闭了连接，没收到完整响应"
-        result["error"] = True
-        log("error", "%s %s：%s" % (label, conn["name"], result["text"]), hexs(frame), **scope)
-        return result
-    except OSError as e:
-        result["text"] = "发送/接收失败：%s" % e
-        result["error"] = True
-        log("error", "%s %s：%s" % (label, conn["name"], result["text"]), hexs(frame), **scope)
-        return result
-    finally:
-        try:
-            sock.close()
-        except OSError:
-            pass
-        if not poll:
-            log("conn", "%s 下线 %s（%s:%d）" % (label, conn["name"], conn["host"], conn["port"]),
-                **scope)
+                result["responseHex"] = "—（广播无响应）"
+                result["text"] = "广播写已发送到 %s:%d（Unit ID 0 从站不回响应）" % (conn["host"], conn["port"])
+                result["connState"] = entry.state
+                return result
+            deadline = time.monotonic() + conn["timeoutSec"]
+            resp_frame, resp_pdu = _read_matching_frame(entry, conn, fc, tid, deadline)
+            text, is_error, values = parse_response(fc, addr, resp_pdu)
+            if not is_error:
+                now = time.time()
+                if fc in (1, 2, 3, 4):
+                    qty = struct.unpack(">H", pdu[3:5])[0] if len(pdu) >= 5 else len(values)
+                    for i in range(min(qty, len(values))):
+                        _mark_point_time(conn.get("id"), FC_AREA[fc], addr + i, "read", now)
+                elif is_write:
+                    for area, taddr, _v in write_targets(pdu):
+                        _mark_point_time(conn.get("id"), area, taddr, "modified", now)
+            result["responseHex"] = hexs(resp_frame)
+            result["text"] = text
+            result["error"] = is_error
+            result["values"] = values
+            if is_error or not poll:
+                log(["error", "frame"] if is_error else ["frame"],
+                    "%s 响应 %s FC%02d：%s" % (label, conn["name"], fc, text),
+                    hexs(resp_frame), **scope)
+            return result
+        except (socket.timeout, TimeoutError):
+            result["text"] = ("超时：%ss 内没收到匹配响应（不匹配的广播数据已丢弃；"
+                              "检查 IP/端口/Unit ID/协议，标准 TCP 和 TCP 转 RTU 不能混用）"
+                              % conn["timeoutSec"])
+            result["error"] = True
+            log("error", "%s %s %s:%d 超时无匹配响应（长连接保持，不断开）"
+                % (label, conn["name"], conn["host"], conn["port"]), hexs(frame), **scope)
+            return result
+        except ConnectionError as e:
+            reason = "对方关闭了连接" if str(e) == "closed" else str(e)
+            entry.drop_connection(reason)
+            result["text"] = reason + "，已安排自动重连"
+            result["error"] = True
+            log("error", "%s %s：%s" % (label, conn["name"], result["text"]), hexs(frame), **scope)
+            return result
+        except OSError as e:
+            entry.drop_connection("发送/接收失败：%s" % e)
+            result["text"] = "发送/接收失败：%s，已安排自动重连" % e
+            result["error"] = True
+            log("error", "%s %s：%s" % (label, conn["name"], result["text"]), hexs(frame), **scope)
+            return result
+        finally:
+            result["connState"] = entry.state
+            result["dropped"] = entry.dropped - dropped_before
 
 
 def master_exchange(raw_conn, fc, addr, raw_value):

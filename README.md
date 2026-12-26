@@ -3,7 +3,7 @@
 一个本地运行的 Modbus 调试工具：既当从站模拟器，又当主站调试客户端。
 网页和接口全部由 **FastAPI** 提供（接口文档在 `/docs`），配置用 **YAML** 保存。
 
-当前版本：2026-12-26-point-card1
+当前版本：2026-12-26-master-fix1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
 
 ## 安装与运行
 
@@ -83,9 +83,20 @@ modbus-debug-tool/
   模拟行为改变值也算修改；时间重启程序后重置，不写入配置文件。
 - **主站调试（主站卡片下方）**：界面和从站一样——上方选择框切
   线圈 / 离散输入 / 保持寄存器 / 输入寄存器，下方逐个点位显示。
-  每区可设扫描起始地址和数量；每个点位可单独命名、设定/写入
+  每区可设扫描起始地址和数量；每个点位是卡片，可单独命名、设**小数点**
+  （显示值 = 原始值 / 10^小数点，如原始 250 显示 25.0，写入时按显示值
+  反算回原始整数）和**单位**、设定/写入
   （线圈切 ON/OFF、保持寄存器改值；离散输入和输入寄存器只读显示），
   可勾「监视」并单独设轮询间隔（0 = 跟随全局），也可设全局轮询间隔。
+- **主站长连接与网关适应**：长连接按 IP:端口+协议复用，扫描/轮询/写入/
+  测试连接都复用同一条 TCP 连接；界面显示连接状态（已连接/重连中/已断开），
+  断线按 1/2/5/10/30 秒退避自动重连，上下线记日志。对方是网关、连接上
+  广播其他设备（A/B）的轮询数据时，事务号/Unit ID/功能码与当前请求
+  不匹配的帧（及无法解析的垃圾数据）直接丢弃并记日志，继续等待匹配响应，
+  不断开连接；超时只算本次请求失败，连接保持。同一个网关 IP:端口下挂
+  多个 485 从站时，可建多个主站设备（不同 Unit ID）共享同一条物理连接，
+  请求串行排队、各设备点位/扫描/日志独立。RTU over TCP 同理按
+  帧长/CRC 校验丢弃不匹配帧。
   手动发送功能码折叠在下方。扫描范围、点位名称、监视设定随主站设备
   保存（YAML 里是 `watch`，`enabled: false` 表示只命名不轮询），
   界面选择也保存。
@@ -137,7 +148,7 @@ device:
     coil: {start: 0, count: 24}
     holding: {start: 0, count: 20}
   watch:
-    - {area: holding, address: 10, name: 产量计数器, poll_interval_ms: 0}
+    - {area: holding, address: 10, name: 产量计数器, poll_interval_ms: 0, decimals: 1, unit: 个}
 ```
 
 整份配置见 `examples/full-config.yaml`。字段说明：
@@ -148,6 +159,7 @@ device:
   （kind 还有 decrement 自减 / random 随机 / toggle 翻转 / sine 正弦）
 - `writable: false` 表示只读点位，主站写入会被拒绝
 - `poll_interval_ms`：全局轮询间隔（毫秒）；监视点位的填 0 表示跟随全局
+- 主站 `watch` 点位还可设 `decimals` 小数点位数（0~6，显示=原始/10^decimals，写入反算）和 `unit` 单位
 - `counts` 是四区点位数量，未定义地址读出来是 0；
   points 写了超出 counts 的地址会自动把 counts 扩到够用
 
@@ -155,7 +167,7 @@ device:
 
 启动后打开 http://localhost:8080/docs 看全部接口，主要有：
 
-- `GET /api/state` 当前配置、实时数值和每点位修改/读取时间（`times` 从站、`masterTimes` 主站）
+- `GET /api/state` 当前配置、实时数值、每点位修改/读取时间（`times` 从站、`masterTimes` 主站）和主站长连接状态（`masterConns`：状态/连接次数/已丢弃不匹配帧数）
 - `GET /api/device-template?type=slave|master` 添加设备的 YAML 模板
 - `POST /api/device-yaml` 用 YAML 添加/编辑单个设备（body: `{type, yaml, existing_id}`）
 - `GET /api/devices/{slave|master}/{id}.yaml` 导出单个设备 YAML

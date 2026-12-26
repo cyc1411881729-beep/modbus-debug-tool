@@ -8,7 +8,7 @@ var AREA = {
 var AREAS = ["coil", "discrete", "holding", "input"];
 var LOG_LABEL = {conn: "连接", frame: "报文", write: "写入", error: "异常", system: "系统", config: "配置"};
 var S = {
-  cfg: null, values: {}, times: {}, masterTimes: {}, version: "", webPort: 0, webEngine: "", configFile: "", logFile: "",
+  cfg: null, values: {}, times: {}, masterTimes: {}, masterConns: {}, version: "", webPort: 0, webEngine: "", configFile: "", logFile: "",
   portErrors: {}, running: true, slaveId: "", masterId: "", deviceKind: "slave", area: "coil",
   search: "", rangeStart: 0, editor: null, notice: "",
   logs: [], logSince: 0, logScope: {kind: "all", id: ""}, logFilter: "all",
@@ -150,6 +150,7 @@ function renderControl() {
     ? "配置已保存到 " + (S.configFile.split("/").pop() || "modbus_config.yaml") + " · " + S.webEngine
     : "加载中…";
   $("version").textContent = S.version || "–";
+  $("versionBadge").textContent = "版本 " + (S.version || "–");
   $("webEngine").textContent = S.webEngine || "FastAPI";
   $("configPath").textContent = S.configFile || "–";
   $("stepConfigPath").textContent = S.configFile || "modbus_config.yaml";
@@ -190,6 +191,7 @@ function renderSlaveCard() {
       '<span style="font-weight:700">主站 · ' + esc(m.name) + "</span>" +
       '<span class="mono" style="font-size:14px">连接 ' + esc(m.host) + ":" + m.port + " · Unit ID " + m.unitId + "</span>" +
       '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 轮询 " + m.pollIntervalMs + "ms</span>" +
+      connBadgeHtml(m) +
       '<span style="margin-left:auto" class="flexwrap">' +
       '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '">导出 YAML</button>' +
       '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>' +
@@ -356,6 +358,22 @@ function watchAt(master, area, addr) {
   }
   return null;
 }
+function pointDecimals(w) { return w && w.decimals ? Math.max(0, Math.min(6, w.decimals)) : 0; }
+function fmtScaled(raw, w) {
+  var d = pointDecimals(w);
+  return d ? (raw / Math.pow(10, d)).toFixed(d) : String(raw);
+}
+function connBadgeHtml(master) {
+  var c = S.masterConns[master.id];
+  if (!c) return '<span class="conn-badge">长连接 · 未连接</span>';
+  if (c.state === "connected") {
+    return '<span class="conn-badge on">长连接 · 已连接' +
+      (c.sharedDevices > 1 ? "（" + c.sharedDevices + " 个设备共用）" : "") + "</span>" +
+      (c.dropped ? '<span class="meta" style="font-size:12px">已丢弃不匹配数据 ' + c.dropped + " 帧</span>" : "");
+  }
+  if (c.state === "reconnecting") return '<span class="conn-badge retry">长连接 · 重连中</span>';
+  return '<span class="conn-badge">长连接 · 已断开</span>';
+}
 function masterPointValue(master, area, addr) {
   var res = S.scanResults[area];
   if (res && !res.error && addr >= res.start && addr < res.start + res.values.length) {
@@ -374,7 +392,7 @@ function masterPointCardHtml(master, area, addr, outside) {
   var name = w && w.name ? w.name : "";
   var got = masterPointValue(master, area, addr);
   var bit = AREA[area].bit;
-  var html = '<div class="point-card' + (w ? "" : " undef") + '">' +
+  var html = '<div class="point-card master-point-card">' +
     '<div class="pc-head">' + (bit ? '<span class="led' + (got && got.value ? " led-on" : "") + '"></span>' : "") +
     '<span class="pc-addr">' + addr + '</span><span class="pc-ref">(' + refAddr(area, addr) + ")</span>" +
     (outside ? '<span class="badge-beh">范围外</span>' : "") + "</div>" +
@@ -399,12 +417,18 @@ function masterPointCardHtml(master, area, addr, outside) {
   } else {
     var hex = got && !got.error ? got.value.toString(16).toUpperCase() : "";
     while (hex && hex.length < 4) hex = "0" + hex;
-    html += '<div class="pc-value"><span class="bigval">' + (got ? (got.error ? "—" : got.value) : "未读") + "</span>" +
+    var dec = pointDecimals(w);
+    html += '<div class="pc-value"><span class="bigval">' +
+      (got ? (got.error ? "—" : fmtScaled(got.value, w)) : "未读") + "</span>" +
+      (w && w.unit ? '<span class="meta">' + esc(w.unit) + "</span>" : "") +
+      (got && !got.error && dec ? '<span class="mono meta" style="font-size:12px">原始 ' + got.value + "</span>" : "") +
       (hex ? '<span class="mono meta" style="font-size:12px">0x' + hex + "</span>" : "") + "</div>";
     if (AREA[area].writable) {
-      html += '<form data-form="scan-write-holding" data-addr="' + addr + '" class="pc-controls">' +
-        '<input name="wv" type="number" min="0" max="65535" value="' + (got && !got.error ? got.value : 0) +
-        '" aria-label="写入保持寄存器 ' + addr + ' 的值" class="small-input" style="width:96px;padding:6px 8px" data-setting="write-value">' +
+      html += '<form data-form="scan-write-holding" data-addr="' + addr + '" data-decimals="' + dec + '" class="pc-controls">' +
+        '<input name="wv" type="number" step="' + (dec ? Math.pow(10, -dec) : 1) + '" value="' +
+        (got && !got.error ? fmtScaled(got.value, w) : 0) +
+        '" aria-label="写入保持寄存器 ' + addr + ' 的值' + (dec ? "（按小数点 " + dec + " 位换算）" : "") +
+        '" class="small-input" style="width:96px;padding:6px 8px" data-setting="write-value">' +
         '<button type="submit" class="btn">写入</button></form>';
     }
   }
@@ -412,6 +436,17 @@ function masterPointCardHtml(master, area, addr, outside) {
     html += '<div class="pc-controls"><span class="badge-ro">只读</span></div>';
   }
   if (got && got.error) html += '<p class="error-text">' + esc(got.error) + "</p>";
+  if (!bit) {
+    html += '<div class="pc-controls">' +
+      '<label class="meta" style="display:flex;align-items:center;gap:4px;font-size:14px">小数点' +
+      '<input type="number" min="0" max="6" step="1" value="' + pointDecimals(w) +
+      '" aria-label="' + AREA[area].label + " " + addr + ' 小数点位数" class="small-input" style="width:56px;padding:6px 8px" ' +
+      'data-setting="point-decimals" data-area="' + area + '" data-addr="' + addr + '"></label>' +
+      '<label class="meta" style="display:flex;align-items:center;gap:4px;font-size:14px">单位' +
+      '<input type="text" maxlength="16" value="' + esc(w && w.unit ? w.unit : "") +
+      '" placeholder="如 ℃" aria-label="' + AREA[area].label + " " + addr + ' 单位" class="small-input" style="width:64px;padding:6px 8px" ' +
+      'data-setting="point-unit" data-area="' + area + '" data-addr="' + addr + '"></label></div>';
+  }
   html += '<div class="pc-controls">' +
     '<label class="meta" style="display:flex;align-items:center;gap:4px;font-size:14px">' +
     '<input type="checkbox" style="width:20px;height:20px" ' + (w && w.enabled !== false ? "checked " : "") +
@@ -431,7 +466,7 @@ function renderMaster() {
   if (S.deviceKind !== "master") return;
   var ae = document.activeElement;
   if (ae && ae.getAttribute && $("masterBody").contains(ae) &&
-      ["point-name", "point-interval", "scan-start", "scan-count", "poll-interval", "write-value"]
+      ["point-name", "point-interval", "point-decimals", "point-unit", "scan-start", "scan-count", "poll-interval", "write-value"]
         .indexOf(ae.getAttribute("data-setting")) >= 0) return;
   var master = curMaster();
   if (!master) {
@@ -448,7 +483,8 @@ function renderMaster() {
     '" aria-label="全局轮询间隔毫秒" class="small-input" style="width:112px" data-setting="poll-interval"></label>' +
     '<button type="button" class="btn" data-action="scan-all">全部扫描</button>' +
     '<button type="button" class="' + (S.polling ? "btn" : "btn-primary") + '" aria-pressed="' + S.polling +
-    '" data-action="toggle-polling">' + (S.polling ? "⏸ 停止轮询" : "▶ 开始轮询") + "</button></div>" +
+    '" data-action="toggle-polling">' + (S.polling ? "⏸ 停止轮询" : "▶ 开始轮询") + "</button>" +
+    connBadgeHtml(master) + "</div>" +
     '<div class="scan-area"><div class="flexwrap" style="align-items:flex-end">' +
     '<span style="font-weight:700;padding-bottom:8px">' + AREA[area].label +
     ' <span class="mono meta" style="font-size:12px;font-weight:400">' + AREA[area].readFc + " · " + refAddr(area, 0) + " 起</span></span>" +
@@ -461,7 +497,7 @@ function renderMaster() {
       ? '<span class="meta" style="font-size:12px;padding-bottom:8px">' + esc(res.atText || "") + " 读到 " + res.values.length + " 点</span>"
       : "") +
     '</div><p class="desc">' + (AREA[area].writable
-      ? "下方每张卡片可单独命名、设定/写入；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。卡片下方是修改时间（成功写入）和读取时间（成功读到）。"
+      ? "下方每张卡片可单独命名、设小数点/单位、设定/写入（写入按小数点换算回原始值）；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。卡片下方是修改时间（成功写入）和读取时间（成功读到）。"
       : "只读区：下方每张卡片可单独命名；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。卡片下方是修改/读取时间。") + "</p>";
   if (res && res.error) html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
   html += '<div class="point-grid">';
@@ -478,6 +514,8 @@ function renderMaster() {
     '<input name="waddr" type="number" min="0" max="65535" value="0" class="input"></label>' +
     '<label><span class="label">名称</span><input name="wname" type="text" maxlength="60" placeholder="如 产量" class="input"></label>' +
     '<label><span class="label">间隔 ms（0=全局）</span><input name="winterval" type="number" min="0" max="3600000" step="100" value="0" class="input"></label>' +
+    '<label><span class="label">小数点（0~6）</span><input name="wdecimals" type="number" min="0" max="6" step="1" value="0" class="input"></label>' +
+    '<label><span class="label">单位</span><input name="wunit" type="text" maxlength="16" placeholder="如 ℃" class="input"></label>' +
     '<div style="display:flex;align-items:flex-end"><button type="submit" class="btn" style="width:100%">添加监视点位</button></div></form>' +
     "</div>";
   var fcOptions = [[1, "FC01 读线圈"], [2, "FC02 读离散输入"], [3, "FC03 读保持寄存器"], [4, "FC04 读输入寄存器"],
@@ -1325,7 +1363,7 @@ document.addEventListener("change", function (ev) {
     var target = null;
     next.masters.forEach(function (m) { if (m.id === master.id) target = m; });
     if (!target) return;
-    if (setting !== "point-name" && setting !== "point-watch" && !isFinite(v)) return;
+    if (setting !== "point-name" && setting !== "point-watch" && setting !== "point-unit" && !isFinite(v)) return;
     if (setting === "poll-interval") {
       if (!Number.isInteger(v) || v < 200) { setNotice("全局轮询间隔至少 200 ms。"); renderMaster(); return; }
       target.pollIntervalMs = Math.min(3600000, v);
@@ -1340,13 +1378,14 @@ document.addEventListener("change", function (ev) {
       target.watch.forEach(function (w) {
         if (w.id === el.getAttribute("data-id")) w.pollIntervalMs = Math.max(0, Math.min(3600000, Math.round(v)));
       });
-    } else if (setting === "point-name" || setting === "point-watch" || setting === "point-interval") {
+    } else if (setting === "point-name" || setting === "point-watch" || setting === "point-interval" ||
+               setting === "point-decimals" || setting === "point-unit") {
       var pa = el.getAttribute("data-area");
       var paddr = Number(el.getAttribute("data-addr"));
       var entry = null;
       target.watch.forEach(function (w) { if (w.area === pa && w.address === paddr) entry = w; });
       if (!entry) {
-        entry = {id: uid(), area: pa, address: paddr, name: "", pollIntervalMs: 0, enabled: false};
+        entry = {id: uid(), area: pa, address: paddr, name: "", pollIntervalMs: 0, enabled: false, decimals: 0, unit: ""};
         target.watch.push(entry);
       }
       if (setting === "point-name") entry.name = String(el.value || "").trim().slice(0, 60);
@@ -1354,7 +1393,11 @@ document.addEventListener("change", function (ev) {
       if (setting === "point-interval") {
         entry.pollIntervalMs = isFinite(v) ? Math.max(0, Math.min(3600000, Math.round(v))) : 0;
       }
-      if (!entry.name && entry.enabled === false && !entry.pollIntervalMs) {
+      if (setting === "point-decimals") {
+        entry.decimals = isFinite(v) ? Math.max(0, Math.min(6, Math.round(v))) : 0;
+      }
+      if (setting === "point-unit") entry.unit = String(el.value || "").trim().slice(0, 16);
+      if (!entry.name && entry.enabled === false && !entry.pollIntervalMs && !entry.decimals && !entry.unit) {
         target.watch = target.watch.filter(function (w) { return w.id !== entry.id; });
       }
       setNotice(AREA[pa].label + " " + paddr + " 设定已保存" +
@@ -1435,12 +1478,13 @@ document.addEventListener("submit", function (ev) {
         renderMasterResult();
       });
   } else if (kind === "scan-write-holding") {
-    var wv = Number(fd.wv);
+    var wdec = Number(form.getAttribute("data-decimals") || 0);
+    var wv = Math.round(Number(fd.wv) * Math.pow(10, wdec));
     var waddr2 = Number(form.getAttribute("data-addr"));
-    if (Number.isInteger(waddr2) && Number.isInteger(wv) && wv >= 0 && wv <= 65535) {
+    if (Number.isInteger(waddr2) && isFinite(wv) && wv >= 0 && wv <= 65535) {
       writeCard("holding", waddr2, wv);
     } else {
-      setNotice("寄存器值要在 0~65535。");
+      setNotice(wdec ? "写入值换算成原始值后要在 0~65535（当前小数点 " + wdec + " 位）。" : "寄存器值要在 0~65535。");
     }
   } else if (kind === "watch-add") {
     var warea = fd.warea;
@@ -1455,13 +1499,17 @@ document.addEventListener("submit", function (ev) {
       if (m.id !== master.id) return;
       var existingW = null;
       m.watch.forEach(function (x) { if (x.area === warea && x.address === waddr) existingW = x; });
+      var wdec2 = Math.max(0, Math.min(6, Math.round(Number(fd.wdecimals) || 0)));
       if (existingW) {
         existingW.enabled = true;
         if (String(fd.wname || "").trim()) existingW.name = String(fd.wname || "").trim();
         existingW.pollIntervalMs = Number.isInteger(winterval) && winterval >= 0 ? winterval : 0;
+        existingW.decimals = wdec2;
+        existingW.unit = String(fd.wunit || "").trim().slice(0, 16);
       } else {
         m.watch.push({id: uid(), area: warea, address: waddr, name: String(fd.wname || "").trim(),
-          pollIntervalMs: Number.isInteger(winterval) && winterval >= 0 ? winterval : 0, enabled: true});
+          pollIntervalMs: Number.isInteger(winterval) && winterval >= 0 ? winterval : 0, enabled: true,
+          decimals: wdec2, unit: String(fd.wunit || "").trim().slice(0, 16)});
       }
     });
     saveConfig(nextW, "监视点位已添加并保存。", true);
@@ -1693,6 +1741,7 @@ function refreshState() {
     S.configFile = data.configFile;
     S.logFile = data.logFile;
     S.portErrors = data.portErrors || {};
+    S.masterConns = data.masterConns || {};
     S.running = data.running;
     if (!S.uiInit) {
       S.uiInit = true;

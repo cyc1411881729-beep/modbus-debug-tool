@@ -2,11 +2,12 @@
 <html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Modbus 本地调试工具</title>
-<link rel="stylesheet" href="/static/style.css"></head>
+<link rel="stylesheet" href="/static/style.css?v=__PROGRAM_VERSION__"></head>
 <body>
 <div class="wrap">
   <header class="flexwrap">
     <h1>Modbus 调试工具</h1>
+    <span class="version-badge" id="versionBadge" title="程序版本号，每次修改递增">版本 __PROGRAM_VERSION__</span>
     <span style="margin-left:auto" class="flexwrap">
       <button type="button" id="btnPause" class="btn">⏸ 暂停模拟</button>
       <button type="button" id="btnResetValues" class="btn">重置数值</button>
@@ -103,5 +104,5 @@
   <footer>程序版本 <span id="version">–</span> · 网页引擎 <span id="webEngine">FastAPI</span> · 配置文件 <span id="configPath">–</span></footer>
 </div>
 <div id="modalRoot"></div>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=__PROGRAM_VERSION__"></script>
 </body></html>

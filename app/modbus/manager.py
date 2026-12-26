@@ -172,6 +172,9 @@ class Manager:
                     srv.start()
             self.slaves = new_slaves
             self.config = cfg
+            # 主站长连接：关掉已删除/参数已变的连接，其余保持不断开
+            from .master import sync_pool
+            sync_pool(cfg["masters"])
             if persist:
                 try:
                     tmp = self.config_path + ".tmp"
@@ -229,7 +232,7 @@ class Manager:
                             if modified is not None or last_read is not None:
                                 times["%s:%s:%d" % (slave.id, area, addr)] = {
                                     "modified": modified, "read": last_read}
-            from .master import point_times_snapshot
+            from .master import connection_status, point_times_snapshot
             return {
                 "version": PROGRAM_VERSION,
                 "webPort": self.web_port,
@@ -239,6 +242,7 @@ class Manager:
                 "values": values,
                 "times": times,
                 "masterTimes": point_times_snapshot(),
+                "masterConns": connection_status(),
                 "configFile": self.config_path,
                 "logFile": logs_module.LOGGER.path if logs_module.LOGGER else "",
                 "portErrors": {str(k): v for k, v in self.port_errors.items()},

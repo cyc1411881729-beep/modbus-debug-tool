@@ -47,6 +47,7 @@ def master_template_yaml(port=502):
         "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
         "# host/port/unit_id 是要连接的从站地址；protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU\n"
         "# scan 是 四区扫描范围；poll_interval_ms 全局轮询间隔；watch 指定点位各自间隔（0=跟随全局）\n"
+        "# watch 还可设 decimals 小数点（显示=原始/10^decimals，如 250 显示 25.0）和 unit 单位\n"
     )
     return header + yaml_dump({"device": {
         "type": "master",
@@ -59,7 +60,8 @@ def master_template_yaml(port=502):
         "poll_interval_ms": 1000,
         "scan": {"coil": {"start": 0, "count": 24}, "discrete": {"start": 0, "count": 16},
                  "holding": {"start": 0, "count": 20}, "input": {"start": 0, "count": 20}},
-        "watch": [{"area": "holding", "address": 10, "name": "产量计数器", "poll_interval_ms": 0}],
+        "watch": [{"area": "holding", "address": 10, "name": "产量计数器", "poll_interval_ms": 0,
+                   "decimals": 0, "unit": ""}],
     }})
 
 
@@ -72,6 +74,15 @@ def create_app(manager):
     app = FastAPI(title="Modbus 本地调试工具", version=PROGRAM_VERSION)
     from fastapi.staticfiles import StaticFiles
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.middleware("http")
+    async def no_cache_static(request, call_next):
+        # 静态文件不缓存：程序更新后浏览器立刻拿到新界面（曾因缓存旧 JS
+        # 导致主站卡片改了却看不到）。index.html 里还带 ?v=版本号 双保险。
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
 
     class ConfigRequest(BaseModel):
         config: dict[str, Any]
@@ -137,8 +148,9 @@ def create_app(manager):
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def index():
-        return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"),
-                            headers={"Cache-Control": "no-store"})
+        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+        html = html.replace("__PROGRAM_VERSION__", PROGRAM_VERSION)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
     @app.get("/index.html", response_class=HTMLResponse, include_in_schema=False)
     def index_html():

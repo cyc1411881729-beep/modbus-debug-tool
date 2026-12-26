@@ -14,4 +14,4 @@ device:
     holding: {start: 0, count: 20}
     input: {start: 0, count: 20}
   watch:
-    - {area: holding, address: 10, name: 产量计数器, poll_interval_ms: 0}
+    - {area: holding, address: 10, name: 产量计数器, poll_interval_ms: 0, decimals: 1, unit: 个}  # decimals 小数点：原始 250 显示 25.0
