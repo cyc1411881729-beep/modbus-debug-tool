@@ -1,0 +1,30 @@
+# 整份配置示例：网页底部「导入」粘贴/导入会替换当前配置，
+# 也可以改名成 modbus_config.yaml 放在项目根目录，重启后加载。
+web_port: 8080
+slaves:
+  - type: slave
+    name: 1号从站 · 产线
+    unit_id: 1
+    port: 1502
+    protocol: tcp
+    counts: {coil: 24, discrete: 16, holding: 1000, input: 100}
+    points:
+      - {area: coil, address: 0, name: 电机启动, value: 1, writable: true, behavior: static}
+      - {area: holding, address: 10, name: 产量计数器, value: 0, writable: true, behavior: {kind: increment, interval_sec: 5, step: 1, min: 0, max: 100}}
+masters:
+  - type: master
+    name: 本机从站
+    host: 127.0.0.1
+    port: 1502
+    unit_id: 1
+    protocol: tcp
+    timeout_sec: 3
+    poll_interval_ms: 1000
+    scan:
+      coil: {start: 0, count: 24}
+      discrete: {start: 0, count: 16}
+      holding: {start: 0, count: 20}
+      input: {start: 0, count: 20}
+    watch:
+      - {area: holding, address: 10, name: 产量计数器, poll_interval_ms: 0}
+ui: {slave_id: slave-1, master_id: master-1, area: coil}

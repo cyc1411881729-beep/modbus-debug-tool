@@ -1,0 +1,233 @@
+"""配置模型：默认值、清洗校验（sanitize）。"""
+import math
+import random
+import re
+
+from ..constants import AREAS, BIT_AREAS, COUNT_KEY, MASTER_WRITABLE
+
+
+def _safe_id(v, seen):
+    if isinstance(v, str):
+        cleaned = re.sub(r"[^A-Za-z0-9_-]", "-", v)[:64]
+    else:
+        cleaned = ""
+    if not cleaned:
+        cleaned = "id-" + "".join(random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8))
+    base = cleaned
+    n = 2
+    while cleaned in seen:
+        cleaned = "%s-%d" % (base, n)
+        n += 1
+    seen.add(cleaned)
+    return cleaned
+
+
+def _safe_name(v, fallback):
+    if not isinstance(v, str):
+        return fallback
+    cleaned = re.sub(r'[\r\n"]', " ", v).strip()[:60]
+    return cleaned or fallback
+
+
+def _num(v, fallback, lo, hi):
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(n):
+        return fallback
+    return min(hi, max(lo, n))
+
+
+def default_scan():
+    return {"coil": {"start": 0, "count": 24}, "discrete": {"start": 0, "count": 16},
+            "holding": {"start": 0, "count": 20}, "input": {"start": 0, "count": 20}}
+
+
+def default_master():
+    return {"id": "master-1", "name": "本机从站", "host": "127.0.0.1", "port": 502,
+            "unitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 1000,
+            "scan": default_scan(),
+            "watch": [{"id": "watch-1", "area": "holding", "address": 10,
+                       "name": "产量计数器", "pollIntervalMs": 0},
+                      {"id": "watch-2", "area": "coil", "address": 3,
+                       "name": "报警灯", "pollIntervalMs": 500}]}
+
+
+def sanitize_master(m, seen_ids):
+    host = m.get("host") if isinstance(m.get("host"), str) else ""
+    host = re.sub(r'[\s"\']', "", host)[:255] or "127.0.0.1"
+    scan_raw = m.get("scan") if isinstance(m.get("scan"), dict) else {}
+    scan = default_scan()
+    for area in AREAS:
+        sr = scan_raw.get(area) if isinstance(scan_raw.get(area), dict) else {}
+        max_count = 2000 if area in BIT_AREAS else 125
+        scan[area] = {
+            "start": int(round(_num(sr.get("start"), scan[area]["start"], 0, 65535))),
+            "count": int(round(_num(sr.get("count"), scan[area]["count"], 1, max_count))),
+        }
+    watch = []
+    seen_watch = set()
+    seen_watch_ids = set()
+    if isinstance(m.get("watch"), list):
+        for w in m["watch"]:
+            if not isinstance(w, dict) or w.get("area") not in AREAS:
+                continue
+            address = int(round(_num(w.get("address"), 0, 0, 65535)))
+            key = (w["area"], address)
+            if key in seen_watch:
+                continue
+            seen_watch.add(key)
+            watch.append({
+                "id": _safe_id(w.get("id"), seen_watch_ids),
+                "area": w["area"],
+                "address": address,
+                "name": _safe_name(w.get("name"), ""),
+                "pollIntervalMs": int(round(_num(w.get("pollIntervalMs"), 0, 0, 3600000))),
+            })
+    return {
+        "id": _safe_id(m.get("id"), seen_ids),
+        "name": _safe_name(m.get("name"), "未命名连接"),
+        "host": host,
+        "port": int(round(_num(m.get("port"), 502, 1, 65535))),
+        "unitId": int(round(_num(m.get("unitId"), 1, 0, 247))),
+        "protocol": "rtu" if m.get("protocol") == "rtu" else "tcp",
+        "timeoutSec": _num(m.get("timeoutSec"), 3, 0.5, 30),
+        "pollIntervalMs": int(round(_num(m.get("pollIntervalMs"), 1000, 200, 3600000))),
+        "scan": scan,
+        "watch": watch,
+    }
+
+
+def sanitize_config(raw):
+    """Validate + normalize an internal config document. Raises ValueError
+    with a user-readable message. Mirrors the Space UI rules."""
+    if not isinstance(raw, dict):
+        raise ValueError("配置不是有效的对象")
+    if not isinstance(raw.get("slaves"), list) or not isinstance(raw.get("points"), list):
+        raise ValueError("配置缺少 slaves / points 数组")
+    slaves = []
+    id_map = {}
+    seen_ids = set()
+    seen_unit_port = set()
+    port_protocol = {}
+    for s in raw["slaves"]:
+        if not isinstance(s, dict):
+            continue
+        unit_id = int(round(_num(s.get("unitId"), 1, 1, 247)))
+        port = int(round(_num(s.get("port"), 502, 1, 65535)))
+        protocol = "rtu" if s.get("protocol") == "rtu" else "tcp"
+        if (port, unit_id) in seen_unit_port:
+            continue
+        if port in port_protocol and port_protocol[port] != protocol:
+            raise ValueError(
+                "端口 %d 上从站监听协议不一致（%s 和 %s），同端口要一致，换端口或改协议"
+                % (port, port_protocol[port], protocol))
+        seen_unit_port.add((port, unit_id))
+        port_protocol[port] = protocol
+        clean_id = _safe_id(s.get("id"), seen_ids)
+        if isinstance(s.get("id"), str):
+            id_map[s["id"]] = clean_id
+        slaves.append({
+            "id": clean_id,
+            "name": _safe_name(s.get("name"), "未命名从站"),
+            "unitId": unit_id,
+            "port": port,
+            "protocol": protocol,
+            "coilCount": int(round(_num(s.get("coilCount"), 0, 0, 65536))),
+            "discreteCount": int(round(_num(s.get("discreteCount"), 0, 0, 65536))),
+            "holdingCount": int(round(_num(s.get("holdingCount"), 0, 0, 65536))),
+            "inputCount": int(round(_num(s.get("inputCount"), 0, 0, 65536))),
+        })
+    if not slaves:
+        raise ValueError("至少要有一个从站")
+    slave_by_id = {s["id"]: s for s in slaves}
+    kinds = ("static", "increment", "decrement", "random", "toggle", "sine")
+    seen_points = set()
+    seen_point_ids = set()
+    points = []
+    for p in raw["points"]:
+        if not isinstance(p, dict):
+            continue
+        area = p.get("area")
+        slave_id = id_map.get(p.get("slaveId"), p.get("slaveId"))
+        if area not in AREAS or slave_id not in slave_by_id:
+            continue
+        slave = slave_by_id[slave_id]
+        address = int(round(_num(p.get("address"), 0, 0, 65535)))
+        if address >= max(1, slave[COUNT_KEY[area]]):
+            continue
+        key = (slave_id, area, address)
+        if key in seen_points:
+            continue
+        seen_points.add(key)
+        b = p.get("behavior") if isinstance(p.get("behavior"), dict) else {}
+        kind = b.get("kind") if b.get("kind") in kinds else "static"
+        bit = area in BIT_AREAS
+        if bit and kind not in ("static", "toggle"):
+            kind = "toggle"
+        value = _num(p.get("value"), 0, 0, 1 if bit else 65535)
+        points.append({
+            "id": _safe_id(p.get("id"), seen_point_ids),
+            "slaveId": slave_id,
+            "area": area,
+            "address": address,
+            "name": _safe_name(p.get("name"), ""),
+            "value": (1 if value else 0) if bit else int(round(value)),
+            "writable": (p.get("writable") is not False) if MASTER_WRITABLE[area] else False,
+            "behavior": {
+                "kind": kind,
+                "intervalSec": _num(b.get("intervalSec"), 5, 0.2, 86400),
+                "step": max(1, int(round(_num(b.get("step"), 1, 1, 65535)))),
+                "min": int(round(_num(b.get("min"), 0, 0, 65535))),
+                "max": int(round(_num(b.get("max"), 100, 0, 65535))),
+            },
+        })
+    points.sort(key=lambda p: (AREAS.index(p["area"]), p["address"]))
+    if not isinstance(raw.get("masters"), list):
+        masters = [default_master()]
+    else:
+        masters = []
+        seen_master_ids = set()
+        for m in raw["masters"]:
+            if isinstance(m, dict):
+                masters.append(sanitize_master(m, seen_master_ids))
+    ui_raw = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
+    ui = {
+        "slaveId": ui_raw.get("slaveId") if ui_raw.get("slaveId") in slave_by_id else slaves[0]["id"],
+        "masterId": ui_raw.get("masterId") if any(m["id"] == ui_raw.get("masterId") for m in masters)
+                    else (masters[0]["id"] if masters else ""),
+        "area": ui_raw.get("area") if ui_raw.get("area") in AREAS else "coil",
+    }
+    return {
+        "version": 1,
+        "webPort": int(round(_num(raw.get("webPort"), 8080, 1, 65535))),
+        "slaves": slaves,
+        "points": points,
+        "masters": masters,
+        "ui": ui,
+    }
+
+
+# ------------------------------------------------- YAML schema (snake_case)
+
+YAML_HEADER = (
+    "# Modbus 调试工具配置（YAML）\n"
+    "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
+    "# behavior: static 固定 / increment 自增 / decrement 自减 / random 随机 / toggle 翻转 / sine 正弦\n"
+)
+
+AREA_ALIASES = {
+    "coil": "coil", "coils": "coil", "线圈": "coil",
+    "discrete": "discrete", "di": "discrete", "离散输入": "discrete", "离散": "discrete",
+    "holding": "holding", "hr": "holding", "保持寄存器": "holding", "保持": "holding",
+    "input": "input", "ir": "input", "输入寄存器": "input", "输入": "input",
+}
+BEHAVIOR_ALIASES = {
+    "static": "static", "固定": "static", "固定值": "static",
+    "increment": "increment", "inc": "increment", "自增": "increment", "自增加": "increment",
+    "decrement": "decrement", "dec": "decrement", "自减": "decrement",
+    "random": "random", "随机": "random",
+    "toggle": "toggle", "翻转": "toggle",
+    "sine": "sine", "正弦": "sine",
+}

@@ -1,0 +1,394 @@
+"""FastAPI 网页与接口层。"""
+import json
+import random
+from pathlib import Path
+
+from . import PROGRAM_VERSION
+from .config.convert import (config_to_yaml, device_to_yaml, master_device_to_yaml,
+                             masters_to_yaml, parse_import_text, parse_master_yaml,
+                             parse_masters_yaml, parse_slave_yaml)
+from .config.yamlio import yaml_dump
+from .default_config import EMBEDDED_CONFIG
+from . import logs as logs_module
+from .logs import log
+from .modbus.master import master_exchange, master_scan, master_test, master_write
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+def slave_template_yaml(unit_id, port):
+    header = (
+        "# 用 YAML 添加从站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的设备 YAML，或导入 .yaml 文件。\n"
+        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU\n"
+        "# area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
+        "# behavior: static 固定，或 {kind: increment, interval_sec: 5, step: 1, min: 0, max: 100} 自增（还有 decrement/random/toggle/sine）\n"
+    )
+    return header + yaml_dump({"device": {
+        "type": "slave",
+        "name": "新从站",
+        "unit_id": unit_id,
+        "port": port,
+        "protocol": "tcp",
+        "counts": {"coil": 24, "discrete": 16, "holding": 1000, "input": 100},
+        "points": [
+            {"area": "coil", "address": 0, "name": "电机启动", "value": 1,
+             "writable": True, "behavior": "static"},
+            {"area": "coil", "address": 1, "name": "急停状态", "value": 0,
+             "writable": False, "behavior": "static"},
+            {"area": "holding", "address": 10, "name": "产量计数器", "value": 0,
+             "writable": True,
+             "behavior": {"kind": "increment", "interval_sec": 5, "step": 1, "min": 0, "max": 100}},
+        ],
+    }})
+
+
+def master_template_yaml(port=502):
+    header = (
+        "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
+        "# host/port/unit_id 是要连接的从站地址；protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU\n"
+        "# scan 是 slaveCard 四区扫描范围；poll_interval_ms 全局轮询间隔；watch 指定点位各自间隔（0=跟随全局）\n"
+    )
+    return header + yaml_dump({"device": {
+        "type": "master",
+        "name": "新主站",
+        "host": "127.0.0.1",
+        "port": port,
+        "unit_id": 1,
+        "protocol": "tcp",
+        "timeout_sec": 3,
+        "poll_interval_ms": 1000,
+        "scan": {"coil": {"start": 0, "count": 24}, "discrete": {"start": 0, "count": 16},
+                 "holding": {"start": 0, "count": 20}, "input": {"start": 0, "count": 20}},
+        "watch": [{"area": "holding", "address": 10, "name": "产量计数器", "poll_interval_ms": 0}],
+    }})
+
+
+def create_app(manager):
+    from fastapi import FastAPI, Query
+    from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+    from pydantic import BaseModel, Field
+    from typing import Any, Optional
+
+    app = FastAPI(title="Modbus 本地调试工具", version=PROGRAM_VERSION)
+    from fastapi.staticfiles import StaticFiles
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    class ConfigRequest(BaseModel):
+        config: dict[str, Any]
+        quiet: bool = False
+
+    class ImportRequest(BaseModel):
+        text: str = Field(max_length=5_000_000)
+
+    class SlaveYamlRequest(BaseModel):
+        yaml: str = Field(max_length=5_000_000)
+        existing_id: Optional[str] = None
+
+    class DeviceYamlRequest(BaseModel):
+        type: str = "slave"
+        yaml: str = Field(max_length=5_000_000)
+        existing_id: Optional[str] = None
+
+    class MastersYamlRequest(BaseModel):
+        yaml: str = Field(max_length=5_000_000)
+        mode: str = "append"
+
+    class SetValueRequest(BaseModel):
+        slaveId: str
+        area: str
+        address: int
+        value: float = 0
+
+    class PauseRequest(BaseModel):
+        running: bool = True
+
+    class MasterRequest(BaseModel):
+        conn: dict[str, Any]
+        fc: int = 3
+        address: int = 0
+        value: Any = ""
+
+    class MasterTestRequest(BaseModel):
+        conn: dict[str, Any]
+
+    class MasterScanRequest(BaseModel):
+        conn: dict[str, Any]
+        area: str
+        start: int = 0
+        count: int = 10
+        poll: bool = False
+
+    class MasterWriteRequest(BaseModel):
+        conn: dict[str, Any]
+        area: str
+        address: int
+        value: float = 0
+
+    def fail(e, status=400):
+        return JSONResponse({"error": str(e)}, status_code=status)
+
+    @app.exception_handler(ValueError)
+    async def value_error_handler(_request, exc):
+        return fail(exc)
+
+    @app.exception_handler(OSError)
+    async def os_error_handler(_request, exc):
+        return fail(exc)
+
+    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def index():
+        return HTMLResponse((STATIC_DIR / "index.html").read_text(encoding="utf-8"),
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/index.html", response_class=HTMLResponse, include_in_schema=False)
+    def index_html():
+        return index()
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon():
+        return Response(status_code=204)
+
+    @app.get("/api/state", summary="当前配置、实时数值和运行状态")
+    def api_state():
+        return manager.state()
+
+    @app.get("/api/config.yaml", summary="导出整份配置 YAML")
+    def api_config_yaml():
+        return PlainTextResponse(
+            config_to_yaml(manager.config), media_type="text/yaml; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="modbus_config.yaml"'})
+
+    @app.get("/api/masters.yaml", summary="导出主站连接 YAML（含扫描/轮询/监视点）")
+    def api_masters_yaml_export():
+        return PlainTextResponse(
+            masters_to_yaml(manager.config["masters"]),
+            media_type="text/yaml; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="modbus_masters.yaml"'})
+
+    @app.get("/api/slaves/{slave_id}.yaml", summary="导出单个设备 YAML")
+    def api_slave_yaml_export(slave_id: str):
+        slave = next((s for s in manager.config["slaves"] if s["id"] == slave_id), None)
+        if slave is None:
+            return fail("从站不存在", 404)
+        return PlainTextResponse(
+            device_to_yaml(slave, manager.config["points"]),
+            media_type="text/yaml; charset=utf-8",
+            headers={"Content-Disposition":
+                     'attachment; filename="device_unit%d_%d.yaml"' % (slave["unitId"], slave["port"])})
+
+    @app.get("/api/slave-template", summary="添加从站的 YAML 模板")
+    def api_slave_template(unit_id: int = Query(1, ge=1, le=247),
+                           port: int = Query(502, ge=1, le=65535)):
+        return {"yaml": slave_template_yaml(unit_id, port)}
+
+    @app.get("/api/device-template", summary="添加设备的 YAML 模板（type=slave|master）")
+    def api_device_template(type: str = Query("slave"),
+                            unit_id: int = Query(1, ge=1, le=247),
+                            port: int = Query(502, ge=1, le=65535)):
+        if type == "master":
+            return {"yaml": master_template_yaml(port)}
+        if type != "slave":
+            raise ValueError("type 只能是 slave（从站）或 master（主站）")
+        return {"yaml": slave_template_yaml(unit_id, port)}
+
+    @app.get("/api/devices/{device_type}/{device_id}.yaml", summary="导出单个设备 YAML（主站/从站）")
+    def api_device_yaml_export(device_type: str, device_id: str):
+        if device_type == "slave":
+            slave = next((s for s in manager.config["slaves"] if s["id"] == device_id), None)
+            if slave is None:
+                return fail("从站设备不存在", 404)
+            return PlainTextResponse(
+                device_to_yaml(slave, manager.config["points"]),
+                media_type="text/yaml; charset=utf-8",
+                headers={"Content-Disposition":
+                         'attachment; filename="slave_unit%d_%d.yaml"' % (slave["unitId"], slave["port"])})
+        if device_type == "master":
+            master = next((m for m in manager.config["masters"] if m["id"] == device_id), None)
+            if master is None:
+                return fail("主站设备不存在", 404)
+            return PlainTextResponse(
+                master_device_to_yaml(master), media_type="text/yaml; charset=utf-8",
+                headers={"Content-Disposition":
+                         'attachment; filename="master_%s_%d.yaml"' % (master["host"], master["port"])})
+        return fail("设备类型只能是 slave 或 master", 404)
+
+    @app.get("/api/logs", summary="增量拉取日志（带 slaveId/masterId 和时间戳）")
+    def api_logs(since: int = 0):
+        return logs_module.LOGGER.since(since)
+
+    @app.get("/api/logs/export", summary="导出日志文本（可按从站/连接过滤，带 Δ 时间差）")
+    def api_logs_export(slave_id: str = "", master_id: str = ""):
+        port = None
+        if slave_id:
+            slave = next((s for s in manager.config["slaves"] if s["id"] == slave_id), None)
+            port = slave["port"] if slave else None
+        return PlainTextResponse(
+            logs_module.LOGGER.export_text(slave_id=slave_id or None,
+                               master_id=master_id or None, port=port),
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="modbus_log.txt"'})
+
+    @app.post("/api/config", summary="保存整份配置（立即生效并写 YAML 文件）")
+    def api_save_config(req: ConfigRequest):
+        cfg, warnings = manager.apply_config(req.config, quiet=req.quiet)
+        return {"ok": True, "config": cfg, "warnings": warnings}
+
+    @app.post("/api/reset", summary="恢复程序内嵌的示例配置")
+    def api_reset():
+        cfg, warnings = manager.apply_config(json.loads(json.dumps(EMBEDDED_CONFIG)))
+        log("config", "已恢复示例配置")
+        return {"ok": True, "config": cfg, "warnings": warnings}
+
+    @app.post("/api/import", summary="导入整份配置（YAML/JSON/CSV，替换当前配置）")
+    def api_import(req: ImportRequest):
+        cfg = parse_import_text(req.text)
+        cfg, warnings = manager.apply_config(cfg)
+        log("config", "导入完成：%d 个从站、%d 个点位、%d 个主站连接"
+            % (len(cfg["slaves"]), len(cfg["points"]), len(cfg["masters"])))
+        return {"ok": True, "config": cfg, "warnings": warnings}
+
+    @app.post("/api/slave-yaml", summary="用 YAML 添加/编辑单个从站（含点位）")
+    def api_slave_yaml(req: SlaveYamlRequest):
+        slave, points = parse_slave_yaml(req.yaml)
+        with manager.lock:
+            current = json.loads(json.dumps(manager.config))
+            existing = None
+            if req.existing_id:
+                existing = next((s for s in current["slaves"] if s["id"] == req.existing_id), None)
+                if existing is None:
+                    raise ValueError("要编辑的从站不存在了，刷新页面再试")
+            if existing is not None:
+                slave["id"] = existing["id"]
+            else:
+                slave["id"] = "slave-" + "".join(
+                    random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8))
+            for p in points:
+                p["slaveId"] = slave["id"]
+            dup = next((s for s in current["slaves"]
+                        if s["id"] != slave["id"] and s["unitId"] == slave["unitId"]
+                        and s["port"] == slave["port"]), None)
+            if dup:
+                raise ValueError("端口 %d 上已经有 Unit ID %d 的从站「%s」。同端口换 unit_id，或换 port。"
+                                 % (slave["port"], slave["unitId"], dup["name"]))
+            conflict = next((s for s in current["slaves"]
+                             if s["id"] != slave["id"] and s["port"] == slave["port"]
+                             and s["protocol"] != slave["protocol"]), None)
+            if conflict:
+                raise ValueError("端口 %d 上已有%s的从站「%s」，同端口监听协议要一致。换 port，或把 protocol 改成一致。"
+                                 % (slave["port"],
+                                    "TCP 转 RTU" if conflict["protocol"] == "rtu" else "标准 Modbus TCP",
+                                    conflict["name"]))
+            if existing is not None:
+                current["slaves"] = [slave if s["id"] == slave["id"] else s
+                                     for s in current["slaves"]]
+            else:
+                current["slaves"].append(slave)
+            current["points"] = [p for p in current["points"] if p["slaveId"] != slave["id"]] + points
+            current["ui"]["slaveId"] = slave["id"]
+            cfg, warnings = manager.apply_config(current, quiet=True)
+            log("config", "%s从站「%s」Unit %d 端口 %d（YAML，%d 个点位）"
+                % ("已按 YAML 保存" if existing else "已添加", slave["name"],
+                   slave["unitId"], slave["port"], len(points)),
+                slave_id=slave["id"], port=slave["port"])
+            return {"ok": True, "config": cfg, "warnings": warnings, "slaveId": slave["id"]}
+
+
+    @app.post("/api/device-yaml", summary="用 YAML 添加/编辑单个设备（type=slave|master）")
+    def api_device_yaml(req: DeviceYamlRequest):
+        if req.type == "slave":
+            result = api_slave_yaml(SlaveYamlRequest(yaml=req.yaml, existing_id=req.existing_id))
+            result["deviceType"] = "slave"
+            result["deviceId"] = result.get("slaveId")
+            return result
+        if req.type != "master":
+            raise ValueError("type 只能是 slave（从站）或 master（主站）")
+        master = parse_master_yaml(req.yaml)
+        with manager.lock:
+            current = json.loads(json.dumps(manager.config))
+            existing = None
+            if req.existing_id:
+                existing = next((m for m in current["masters"] if m["id"] == req.existing_id), None)
+                if existing is None:
+                    raise ValueError("要编辑的主站设备不存在了，刷新页面再试")
+            if existing is not None:
+                master["id"] = existing["id"]
+                # YAML 没写扫描/监视点时保留原设置，避免编辑连接参数清掉调试界面状态
+                if "scan" not in req.yaml:
+                    master["scan"] = existing["scan"]
+                if "watch" not in req.yaml:
+                    master["watch"] = existing["watch"]
+                current["masters"] = [master if m["id"] == master["id"] else m
+                                      for m in current["masters"]]
+            else:
+                master["id"] = "master-" + "".join(
+                    random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8))
+                current["masters"].append(master)
+            current["ui"]["masterId"] = master["id"]
+            cfg, warnings = manager.apply_config(current, quiet=True)
+            log("config", "%s主站设备「%s」连接 %s:%d Unit %d（YAML）"
+                % ("已按 YAML 保存" if existing else "已添加", master["name"],
+                   master["host"], master["port"], master["unitId"]),
+                master_id=master["id"], port=master["port"])
+            return {"ok": True, "config": cfg, "warnings": warnings,
+                    "deviceType": "master", "deviceId": master["id"], "masterId": master["id"]}
+
+    @app.post("/api/masters-yaml", summary="导入主站连接 YAML（追加或替换）")
+    def api_masters_yaml(req: MastersYamlRequest):
+        imported = parse_masters_yaml(req.yaml)
+        with manager.lock:
+            current = json.loads(json.dumps(manager.config))
+            if req.mode == "replace":
+                current["masters"] = imported
+            else:
+                existing_ids = {m["id"] for m in current["masters"]}
+                for m in imported:
+                    if m["id"] in existing_ids:
+                        m["id"] = "master-" + "".join(
+                            random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8))
+                    current["masters"].append(m)
+            if imported:
+                current["ui"]["masterId"] = imported[0]["id"]
+            cfg, warnings = manager.apply_config(current, quiet=True)
+            log("config", "已%s导入 %d 个主站连接（含扫描/轮询/监视点设置）"
+                % ("替换" if req.mode == "replace" else "追加", len(imported)),
+                master_id=imported[0]["id"] if imported else None)
+            return {"ok": True, "config": cfg, "warnings": warnings}
+
+    @app.post("/api/set", summary="本地网页改值")
+    def api_set(req: SetValueRequest):
+        return {"ok": True, "value": manager.set_value(req.slaveId, req.area, req.address, req.value)}
+
+    @app.post("/api/pause", summary="暂停/继续模拟数据变化")
+    def api_pause(req: PauseRequest):
+        manager.running = req.running
+        log("system", "模拟已继续" if manager.running else "模拟已暂停（从站仍在监听）")
+        return {"ok": True, "running": manager.running}
+
+    @app.post("/api/reset-values", summary="数值重置为点位初始值")
+    def api_reset_values():
+        manager.reset_values()
+        return {"ok": True}
+
+    @app.post("/api/logs/clear", summary="清空网页日志（日志文件历史保留）")
+    def api_logs_clear():
+        last_id = logs_module.LOGGER.clear()
+        log("system", "日志已清空（日志文件历史保留）")
+        return {"ok": True, "lastId": last_id}
+
+    @app.post("/api/master", summary="主站调试：发送一帧任意功能码")
+    def api_master(req: MasterRequest):
+        return master_exchange(req.conn, req.fc, req.address, req.value)
+
+    @app.post("/api/master-test", summary="主站调试：测试连接")
+    def api_master_test(req: MasterTestRequest):
+        return master_test(req.conn)
+
+    @app.post("/api/master/scan", summary="主站调试 slaveCard：扫描一个区域")
+    def api_master_scan(req: MasterScanRequest):
+        return master_scan(req.conn, req.area, req.start, req.count, poll=req.poll)
+
+    @app.post("/api/master/write", summary="主站调试 slaveCard：写线圈/保持寄存器")
+    def api_master_write(req: MasterWriteRequest):
+        return master_write(req.conn, req.area, req.address, req.value)
+
+    return app

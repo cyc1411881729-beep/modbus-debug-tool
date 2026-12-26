@@ -1,0 +1,17 @@
+# 从站设备示例：在网页「添加设备」里选从站，粘贴或导入这个文件。
+device:
+  type: slave
+  name: 示例从站
+  unit_id: 3
+  port: 1502
+  protocol: tcp        # tcp=标准 Modbus TCP，rtu=TCP 转 RTU
+  counts: {coil: 24, discrete: 16, holding: 1000, input: 100}
+  points:
+    - {area: coil, address: 0, name: 电机启动, value: 1, writable: true, behavior: static}
+    - {area: coil, address: 1, name: 急停状态, value: 0, writable: false, behavior: static}
+    - area: holding
+      address: 10
+      name: 产量计数器
+      value: 0
+      writable: true
+      behavior: {kind: increment, interval_sec: 5, step: 1, min: 0, max: 100}
