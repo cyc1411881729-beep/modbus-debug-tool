@@ -63,7 +63,8 @@ def master_to_yaml(m):
         "scan": {a: {"start": m["scan"][a]["start"], "count": m["scan"][a]["count"]}
                  for a in AREAS},
         "watch": [{"area": w["area"], "address": w["address"], "name": w.get("name", ""),
-                   "poll_interval_ms": w.get("pollIntervalMs", 0)} for w in m.get("watch", [])],
+                   "poll_interval_ms": w.get("pollIntervalMs", 0),
+                   "enabled": w.get("enabled", True) is not False} for w in m.get("watch", [])],
     }
 
 
@@ -170,7 +171,8 @@ def _master_from_yaml(raw):
                               random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8)),
                           "area": area, "address": w.get("address", 0),
                           "name": w.get("name", ""),
-                          "pollIntervalMs": _pick(w, "poll_interval_ms", "pollIntervalMs") or 0})
+                          "pollIntervalMs": _pick(w, "poll_interval_ms", "pollIntervalMs") or 0,
+                          "enabled": _pick(w, "enabled", "watch_enabled") is not False})
     return {
         "id": m["id"] if isinstance(m.get("id"), str) and m["id"] else "master-" + "".join(
             random.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8)),

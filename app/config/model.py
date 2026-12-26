@@ -84,6 +84,7 @@ def sanitize_master(m, seen_ids):
                 "address": address,
                 "name": _safe_name(w.get("name"), ""),
                 "pollIntervalMs": int(round(_num(w.get("pollIntervalMs"), 0, 0, 3600000))),
+                "enabled": w.get("enabled") is not False,
             })
     return {
         "id": _safe_id(m.get("id"), seen_ids),

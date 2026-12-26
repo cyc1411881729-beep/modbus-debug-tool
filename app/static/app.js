@@ -16,7 +16,7 @@ var S = {
   fc: 3, masterAddr: "0", masterValue: "10", masterResult: null,
   scanResults: {}, watchValues: {}, polling: false, writeTarget: null,
   batchOpen: false, confirmImport: false, confirmReset: false, codeShown: false,
-  uiInit: false, saveTimer: null
+  uiInit: false, saveTimer: null, cfgDirty: false
 };
 var pollDue = {};
 var pollInFlight = {};
@@ -96,10 +96,12 @@ function saveConfig(next, msg, quiet) {
   });
 }
 function saveQuietDebounced() {
+  S.cfgDirty = true;
   if (S.saveTimer) clearTimeout(S.saveTimer);
   S.saveTimer = setTimeout(function () {
-    api("/api/config", {config: S.cfg, quiet: true}).then(function (data) {
-      S.cfg = data.config;
+    var payload = S.cfg;
+    api("/api/config", {config: payload, quiet: true}).then(function (data) {
+      if (S.cfg === payload) { S.cfg = data.config; S.cfgDirty = false; }
     }).catch(function (e) { setNotice("保存设置失败：" + e.message); });
   }, 300);
 }
@@ -162,7 +164,15 @@ function renderSlaveCard() {
       '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 轮询 " + m.pollIntervalMs + "ms</span>" +
       '<span style="margin-left:auto" class="flexwrap">' +
       '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '">导出 YAML</button>' +
-      '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>';
+      '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>' +
+      '<div class="area-grid">' + AREAS.map(function (a) {
+        var range = m.scan[a];
+        var watched = m.watch.filter(function (w) { return w.area === a && w.enabled !== false; }).length;
+        return '<button type="button" class="area-btn" aria-pressed="' + (S.area === a) +
+          '" data-action="select-area" data-area="' + a + '"><b>' + AREA[a].label + "</b>" +
+          "<span>扫 " + range.start + " 起 " + range.count + " 点 · " + AREA[a].readFc + "</span>" +
+          "<span>监视 " + watched + "</span></button>";
+      }).join("") + "</div>";
     return;
   }
   var slave = curSlave();
@@ -322,126 +332,148 @@ function renderBatch() {
     '<button type="button" class="btn" data-action="batch-close">取消</button></div></form>';
 }
 
+function watchAt(master, area, addr) {
+  for (var i = 0; i < master.watch.length; i++) {
+    if (master.watch[i].area === area && master.watch[i].address === addr) return master.watch[i];
+  }
+  return null;
+}
+function masterPointValue(master, area, addr) {
+  var res = S.scanResults[area];
+  if (res && !res.error && addr >= res.start && addr < res.start + res.values.length) {
+    return {value: res.values[addr - res.start]};
+  }
+  var w = watchAt(master, area, addr);
+  var wv = w ? S.watchValues[w.id] : null;
+  if (wv && !wv.error) return {value: wv.value};
+  if (wv && wv.error) return {error: wv.error};
+  if (res && res.error && addr >= res.start && addr < res.start + master.scan[area].count) return {error: res.error};
+  return null;
+}
+function masterPointRowHtml(master, area, addr, outside) {
+  var w = watchAt(master, area, addr);
+  var local = localPointForMaster(master, area, addr);
+  var name = w && w.name ? w.name : "";
+  var got = masterPointValue(master, area, addr);
+  var bit = AREA[area].bit;
+  var html = '<div class="point-row master-point-row"><span class="mono meta" style="font-size:14px">' + addr +
+    ' <span style="font-size:12px">(' + refAddr(area, addr) + ")</span>" +
+    (outside ? ' <span class="badge-beh">范围外</span>' : "") + "</span>" +
+    '<input type="text" maxlength="60" value="' + esc(name) + '" placeholder="' +
+    esc(local && local.name ? local.name : "点位名称") + '" aria-label="' + AREA[area].label + " " + addr +
+    ' 名称" class="small-input point-name" data-setting="point-name" data-area="' + area + '" data-addr="' + addr + '">';
+  if (bit) {
+    html += '<span><span class="led' + (got && got.value ? " led-on" : "") + '"></span> ' +
+      '<span class="mono" style="font-weight:700">' + (got ? (got.error ? "—" : got.value ? "ON" : "OFF") : "未读") + "</span></span>";
+    if (AREA[area].writable) {
+      if (got && !got.error) {
+        html += '<button type="button" class="btn" data-action="scan-write-coil" data-addr="' + addr +
+          '" data-value="' + (got.value ? 0 : 1) + '" aria-label="写线圈 ' + addr + "，当前 " +
+          (got.value ? "ON" : "OFF") + '">切到 ' + (got.value ? "OFF" : "ON") + "</button>";
+      } else {
+        html += '<span class="flexwrap" style="gap:4px">' +
+          '<button type="button" class="btn" data-action="scan-write-coil" data-addr="' + addr + '" data-value="1">写 ON</button>' +
+          '<button type="button" class="btn" data-action="scan-write-coil" data-addr="' + addr + '" data-value="0">写 OFF</button></span>';
+      }
+    }
+  } else {
+    var hex = got && !got.error ? got.value.toString(16).toUpperCase() : "";
+    while (hex && hex.length < 4) hex = "0" + hex;
+    html += '<span class="bigval">' + (got ? (got.error ? "—" : got.value) : "未读") + "</span>" +
+      (hex ? '<span class="mono meta" style="font-size:12px">0x' + hex + "</span>" : "");
+    if (AREA[area].writable) {
+      html += '<form data-form="scan-write-holding" data-addr="' + addr + '" class="flexwrap" style="gap:4px">' +
+        '<input name="wv" type="number" min="0" max="65535" value="' + (got && !got.error ? got.value : 0) +
+        '" aria-label="写入保持寄存器 ' + addr + ' 的值" class="small-input" style="width:96px;padding:6px 8px">' +
+        '<button type="submit" class="btn">写入</button></form>';
+    }
+  }
+  if (local && !local.writable && AREA[area].writable) html += '<span class="badge-ro">只读</span>';
+  if (got && got.error) html += '<span class="error-text">' + esc(got.error) + "</span>";
+  html += '<span style="margin-left:auto" class="flexwrap">' +
+    '<label class="meta" style="display:flex;align-items:center;gap:4px;font-size:14px">' +
+    '<input type="checkbox" style="width:20px;height:20px" ' + (w && w.enabled !== false ? "checked " : "") +
+    'aria-label="监视' + AREA[area].label + " " + addr + '" data-setting="point-watch" data-area="' + area +
+    '" data-addr="' + addr + '">监视</label>' +
+    '<label class="meta" style="display:flex;align-items:center;gap:4px;font-size:14px">间隔 ms' +
+    '<input type="number" min="0" max="3600000" step="100" value="' + (w ? w.pollIntervalMs : 0) +
+    '" aria-label="' + AREA[area].label + " " + addr + ' 轮询间隔毫秒，0 跟随全局" class="small-input" style="width:96px;padding:6px 8px" ' +
+    'data-setting="point-interval" data-area="' + area + '" data-addr="' + addr + '"></label>' +
+    '<button type="button" class="btn" data-action="point-read" data-area="' + area + '" data-addr="' + addr + '">读一次</button>' +
+    (w ? '<button type="button" class="btn" data-action="watch-delete" data-id="' + esc(w.id) +
+      '" aria-label="清除' + AREA[area].label + " " + addr + ' 的名称和监视设定">清除设定</button>' : "") +
+    "</span></div>";
+  return html;
+}
 function renderMaster() {
   if (S.deviceKind !== "master") return;
+  var ae = document.activeElement;
+  if (ae && ae.getAttribute && $("masterBody").contains(ae) &&
+      ["point-name", "point-interval", "scan-start", "scan-count", "poll-interval"]
+        .indexOf(ae.getAttribute("data-setting")) >= 0) return;
   var master = curMaster();
   if (!master) {
     $("masterBody").innerHTML = '<p class="empty">还没有主站设备，点「添加设备」选主站添加。</p>';
     renderMasterResult();
     return;
   }
+  var area = S.area;
+  var range = master.scan[area];
+  var res = S.scanResults[area];
+  var html = '<div class="flexwrap" style="align-items:flex-end">' +
+    '<label><span class="label">全局轮询间隔（毫秒）</span>' +
+    '<input type="number" min="200" max="3600000" step="100" value="' + master.pollIntervalMs +
+    '" aria-label="全局轮询间隔毫秒" class="small-input" style="width:112px" data-setting="poll-interval"></label>' +
+    '<button type="button" class="btn" data-action="scan-all">全部扫描</button>' +
+    '<button type="button" class="' + (S.polling ? "btn" : "btn-primary") + '" aria-pressed="' + S.polling +
+    '" data-action="toggle-polling">' + (S.polling ? "⏸ 停止轮询" : "▶ 开始轮询") + "</button></div>" +
+    '<div class="scan-area"><div class="flexwrap" style="align-items:flex-end">' +
+    '<span style="font-weight:700;padding-bottom:8px">' + AREA[area].label +
+    ' <span class="mono meta" style="font-size:12px;font-weight:400">' + AREA[area].readFc + " · " + refAddr(area, 0) + " 起</span></span>" +
+    '<label><span class="label">起始地址</span><input type="number" min="0" max="65535" value="' + range.start +
+    '" aria-label="' + AREA[area].label + '扫描起始地址" class="small-input" data-setting="scan-start" data-area="' + area + '"></label>' +
+    '<label><span class="label">扫描数量</span><input type="number" min="1" max="' + (AREA[area].bit ? 2000 : 125) +
+    '" value="' + range.count + '" aria-label="' + AREA[area].label + '扫描数量" class="small-input" data-setting="scan-count" data-area="' + area + '"></label>' +
+    '<button type="button" class="btn-primary" data-action="scan-area" data-area="' + area + '">扫描' + AREA[area].label + "</button>" +
+    (res && !res.error
+      ? '<span class="meta" style="font-size:12px;padding-bottom:8px">' + esc(res.atText || "") + " 读到 " + res.values.length + " 点</span>"
+      : "") +
+    '</div><p class="desc">' + (AREA[area].writable
+      ? "下方每个点位可单独命名、设定/写入；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。"
+      : "只读区：下方每个点位可单独命名；勾「监视」后按间隔轮询（0=跟随全局），设定随设备保存。") + "</p>";
+  if (res && res.error) html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
+  html += '<div style="margin-top:4px">';
+  for (var i = 0; i < range.count; i++) html += masterPointRowHtml(master, area, range.start + i, false);
+  master.watch.forEach(function (w) {
+    if (w.area === area && (w.address < range.start || w.address >= range.start + range.count)) {
+      html += masterPointRowHtml(master, area, w.address, true);
+    }
+  });
+  html += "</div>" +
+    '<form data-form="watch-add" class="form-grid" style="grid-template-columns:repeat(2,1fr)">' +
+    '<input type="hidden" name="warea" value="' + area + '">' +
+    '<label><span class="label">添加监视点位地址（' + AREA[area].label + '）</span>' +
+    '<input name="waddr" type="number" min="0" max="65535" value="0" class="input"></label>' +
+    '<label><span class="label">名称</span><input name="wname" type="text" maxlength="60" placeholder="如 产量" class="input"></label>' +
+    '<label><span class="label">间隔 ms（0=全局）</span><input name="winterval" type="number" min="0" max="3600000" step="100" value="0" class="input"></label>' +
+    '<div style="display:flex;align-items:flex-end"><button type="submit" class="btn" style="width:100%">添加监视点位</button></div></form>' +
+    "</div>";
   var fcOptions = [[1, "FC01 读线圈"], [2, "FC02 读离散输入"], [3, "FC03 读保持寄存器"], [4, "FC04 读输入寄存器"],
     [5, "FC05 写单个线圈"], [6, "FC06 写单个寄存器"], [15, "FC15 写多个线圈"], [16, "FC16 写多个寄存器"]];
   var isRead = S.fc <= 4;
   var isMulti = S.fc === 15 || S.fc === 16;
   var valueLabel = isRead ? "读取数量" : S.fc === 5 ? "值（1=ON，0=OFF）" : isMulti ? "值列表（逗号分开）" : "写入值";
-  var html =     '<form data-form="master-exec" class="form-grid">' +
+  html += '<details style="margin-top:16px"><summary style="cursor:pointer;font-weight:700">手动发送功能码</summary>' +
+    '<form data-form="master-exec" class="form-grid">' +
     '<label><span class="label">功能码</span><select id="fcSelect" class="input" aria-label="功能码">' +
     fcOptions.map(function (o) {
       return '<option value="' + o[0] + '"' + (S.fc === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
     }).join("") + "</select></label>" +
     '<label><span class="label">起始地址（0 起）</span><input name="addr" id="masterAddr" type="number" min="0" max="65535" value="' + esc(S.masterAddr) + '" class="input"></label>' +
     '<label class="span2"><span class="label">' + valueLabel + '</span><input name="value" id="masterValue" type="text" value="' + esc(S.masterValue) + '" class="input"></label>' +
-    '<div style="display:flex;align-items:flex-end"><button type="submit" class="btn-primary" style="width:100%">发送</button></div></form>';
-  html += scanHtml(master);
+    '<div style="display:flex;align-items:flex-end"><button type="submit" class="btn-primary" style="width:100%">发送</button></div></form></details>';
   $("masterBody").innerHTML = html;
   renderMasterResult();
-}
-function scanHtml(master) {
-  var html = '<div class="scan-card">' +
-    '<div class="flexwrap" style="align-items:flex-end">' +
-    '<label><span class="label">全局轮询间隔（毫秒）</span>' +
-    '<input type="number" min="200" max="3600000" step="100" value="' + master.pollIntervalMs +
-    '" aria-label="全局轮询间隔毫秒" class="small-input" style="width:112px" data-setting="poll-interval"></label>' +
-    '<button type="button" class="btn" data-action="scan-all">全部扫描</button>' +
-    '<button type="button" class="' + (S.polling ? "btn" : "btn-primary") + '" aria-pressed="' + S.polling +
-    '" data-action="toggle-polling">' + (S.polling ? "⏸ 停止轮询" : "▶ 开始轮询") + "</button>" +
-    "</div>" +
-    '<p class="desc">四区各设起始地址和扫描数量；线圈点格子直接写 ON/OFF，保持寄存器点格子改值写入。设置随设备保存。</p>';
-  AREAS.forEach(function (a) {
-    var range = master.scan[a];
-    var res = S.scanResults[a];
-    html += '<div class="scan-area"><div class="flexwrap" style="align-items:flex-end">' +
-      '<span style="font-weight:700;padding-bottom:8px">' + AREA[a].label +
-      ' <span class="mono meta" style="font-size:12px;font-weight:400">' + AREA[a].readFc + " · " + refAddr(a, 0) + " 起</span></span>" +
-      '<label><span class="label">起始地址</span><input type="number" min="0" max="65535" value="' + range.start +
-      '" aria-label="' + AREA[a].label + '扫描起始地址" class="small-input" data-setting="scan-start" data-area="' + a + '"></label>' +
-      '<label><span class="label">扫描数量</span><input type="number" min="1" max="' + (AREA[a].bit ? 2000 : 125) +
-      '" value="' + range.count + '" aria-label="' + AREA[a].label + '扫描数量" class="small-input" data-setting="scan-count" data-area="' + a + '"></label>' +
-      '<button type="button" class="btn-primary" data-action="scan-area" data-area="' + a + '">扫描' + AREA[a].label + "</button>" +
-      (res && !res.error
-        ? '<span class="meta" style="font-size:12px;padding-bottom:8px">' + esc(res.atText || "") + " 读到 " + res.values.length + " 点</span>"
-        : "") +
-      "</div>";
-    if (res && res.error) {
-      html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
-    } else if (res) {
-      html += '<div class="scan-grid">';
-      res.values.forEach(function (v, i) {
-        var addr = res.start + i;
-        var point = localPointForMaster(master, a, addr);
-        var inner = (AREA[a].bit ? '<span class="led' + (v ? " led-on" : "") + '"></span> ' : "") +
-          '<span class="addr">' + addr + '</span><span class="val">' + (AREA[a].bit ? (v ? "ON" : "OFF") : v) + "</span>" +
-          '<span class="nm">' + esc(point && point.name ? point.name : "") +
-          (point && !point.writable && AREA[a].writable ? " · 只读" : "") + "</span>";
-        if (a === "coil") {
-          html += '<button type="button" class="scan-cell" data-action="scan-write-coil" data-addr="' + addr +
-            '" data-value="' + (v ? 0 : 1) + '" aria-label="写线圈 ' + addr + "，当前 " + (v ? "ON" : "OFF") + '，点击切换">' + inner + "</button>";
-        } else if (a === "holding") {
-          var sel = S.writeTarget && S.writeTarget.area === a && S.writeTarget.address === addr;
-          html += '<button type="button" class="scan-cell' + (sel ? " selected" : "") +
-            '" data-action="scan-select-holding" data-addr="' + addr + '" aria-label="写保持寄存器 ' + addr + "，当前 " + v + '">' + inner + "</button>";
-        } else {
-          html += '<div class="scan-cell">' + inner + "</div>";
-        }
-      });
-      html += "</div>";
-    } else {
-      html += '<p class="empty">还没扫描，点「扫描' + AREA[a].label + '」或开始轮询。</p>';
-    }
-    if (S.writeTarget && S.writeTarget.area === a) {
-      var cur = res && S.writeTarget.address >= res.start && S.writeTarget.address < res.start + res.values.length
-        ? res.values[S.writeTarget.address - res.start] : 0;
-      html += '<form data-form="scan-write-holding" class="flexwrap" style="margin-top:8px;align-items:flex-end">' +
-        '<label><span class="label">写保持寄存器 ' + S.writeTarget.address + '（FC06）</span>' +
-        '<input name="wv" type="number" min="0" max="65535" value="' + cur + '" aria-label="写入保持寄存器 ' +
-        S.writeTarget.address + ' 的值" class="small-input" style="width:128px"></label>' +
-        '<button type="submit" class="btn-primary">写入</button>' +
-        '<button type="button" class="btn" data-action="scan-write-cancel">取消</button></form>';
-    }
-    html += "</div>";
-  });
-  html += '<div class="scan-area"><h4>指定点位轮询（监视点位）</h4>' +
-    '<p class="desc">每个点位可单独设轮询间隔（毫秒），填 0 表示跟随全局间隔。点位列表随连接保存，导入/导出 YAML 也带上。</p>';
-  if (!master.watch.length) {
-    html += '<p class="empty">还没有监视点位，在下面添加。</p>';
-  } else {
-    master.watch.forEach(function (w) {
-      var wv = S.watchValues[w.id];
-      var shown = !wv ? "未读" : wv.error ? "—" : AREA[w.area].bit ? (wv.value ? "ON" : "OFF") : wv.value;
-      html += '<div class="watch-row"><span class="mono meta" style="font-size:14px">' + AREA[w.area].label + " " + w.address + "</span>" +
-        '<span style="min-width:80px;font-weight:500">' + esc(w.name || "未命名") + "</span>" +
-        '<span class="mono" style="font-size:20px;font-weight:700">' + shown + "</span>" +
-        (wv && wv.error ? '<span class="error-text">' + esc(wv.error) + "</span>" : "") +
-        '<label class="meta" style="display:flex;align-items:center;gap:4px;font-size:14px">间隔 ms' +
-        '<input type="number" min="0" max="3600000" step="100" value="' + w.pollIntervalMs +
-        '" aria-label="监视点位 ' + AREA[w.area].label + " " + w.address + ' 轮询间隔毫秒" class="small-input" style="padding:6px 8px" data-setting="watch-interval" data-id="' + esc(w.id) + '"></label>' +
-        '<span style="margin-left:auto" class="flexwrap">' +
-        '<button type="button" class="btn" data-action="watch-read" data-id="' + esc(w.id) + '">读一次</button>' +
-        '<button type="button" class="btn" data-action="watch-delete" data-id="' + esc(w.id) +
-        '" aria-label="删除监视点位 ' + AREA[w.area].label + " " + w.address + '">删除</button></span></div>';
-    });
-  }
-  html += '<form data-form="watch-add" class="form-grid" style="grid-template-columns:repeat(2,1fr)">' +
-    '<label><span class="label">区域</span><select name="warea" class="input" aria-label="监视点位区域">' +
-    AREAS.map(function (a) { return '<option value="' + a + '">' + AREA[a].label + "</option>"; }).join("") +
-    "</select></label>" +
-    '<label><span class="label">地址</span><input name="waddr" type="number" min="0" max="65535" value="0" class="input"></label>' +
-    '<label><span class="label">名称</span><input name="wname" type="text" maxlength="60" placeholder="如 产量" class="input"></label>' +
-    '<label><span class="label">间隔 ms（0=全局）</span><input name="winterval" type="number" min="0" max="3600000" step="100" value="0" class="input"></label>' +
-    '<div style="display:flex;align-items:flex-end"><button type="submit" class="btn-primary" style="width:100%">添加监视点位</button></div></form>';
-  html += "</div></div>";
-  return html;
 }
 function localPointForMaster(master, area, addr) {
   if (["127.0.0.1", "localhost", "::1"].indexOf(String(master.host).toLowerCase()) < 0) return null;
@@ -498,10 +530,17 @@ function readWatch(w, fromPoll) {
   pollInFlight[key] = true;
   return api("/api/master/scan", {conn: master, area: w.area, start: w.address, count: 1, poll: !!fromPoll})
     .then(function (data) {
-      S.watchValues[w.id] = {
-        value: data.values && data.values.length ? data.values[0] : undefined,
-        error: data.error ? data.text : ""
-      };
+      S.watchValues[w.id] = data.error
+        ? {error: data.text || "读取失败"}
+        : {value: data.values && data.values.length ? data.values[0] : 0};
+      if (!data.error) {
+        var res = S.scanResults[w.area];
+        if (res && !res.error && w.address >= res.start && w.address < res.start + res.values.length) {
+          res.values[w.address - res.start] = S.watchValues[w.id].value;
+        }
+        var realWatch = watchAt(master, w.area, w.address);
+        if (realWatch) S.watchValues[realWatch.id] = S.watchValues[w.id];
+      }
       if (!fromPoll) {
         S.masterResult = {req: data.requestHex || "—", resp: data.responseHex || "—", text: data.text, error: data.error};
       }
@@ -546,6 +585,7 @@ function pollTick() {
     AREAS.forEach(function (a) { scanArea(a, true); });
   }
   master.watch.forEach(function (w) {
+    if (w.enabled === false) return;
     var due = pollDue["watch:" + w.id];
     if (due !== undefined && now >= due) {
       pollDue["watch:" + w.id] = now + (w.pollIntervalMs || master.pollIntervalMs);
@@ -564,13 +604,14 @@ function togglePolling() {
   }
   var now = Date.now();
   pollDue = {scan: now + master.pollIntervalMs};
-  master.watch.forEach(function (w) {
+  var watched = master.watch.filter(function (w) { return w.enabled !== false; });
+  watched.forEach(function (w) {
     pollDue["watch:" + w.id] = now + (w.pollIntervalMs || master.pollIntervalMs);
   });
   AREAS.forEach(function (a) { scanArea(a, true); });
-  master.watch.forEach(function (w) { readWatch(w, true); });
+  watched.forEach(function (w) { readWatch(w, true); });
   S.polling = true;
-  setNotice("主站轮询已开始：四区扫描每 " + master.pollIntervalMs + " ms，监视点位 " + master.watch.length + " 个（各自间隔，0=跟随全局）。");
+  setNotice("主站轮询已开始：四区扫描每 " + master.pollIntervalMs + " ms，监视点位 " + watched.length + " 个（各自间隔，0=跟随全局）。");
   renderMaster();
 }
 function formatDelta(ms) {
@@ -1139,6 +1180,9 @@ document.addEventListener("click", function (ev) {
   } else if (action === "scan-write-cancel") {
     S.writeTarget = null;
     renderMaster();
+  } else if (action === "point-read") {
+    readWatch({id: "point:" + btn.getAttribute("data-area") + ":" + btn.getAttribute("data-addr"),
+      area: btn.getAttribute("data-area"), address: Number(btn.getAttribute("data-addr"))}, false);
   } else if (action === "watch-read") {
     var w = master.watch.filter(function (x) { return x.id === btn.getAttribute("data-id"); })[0];
     if (w) readWatch(w, false);
@@ -1251,7 +1295,8 @@ document.addEventListener("change", function (ev) {
     var next = clone(S.cfg);
     var target = null;
     next.masters.forEach(function (m) { if (m.id === master.id) target = m; });
-    if (!target || !isFinite(v)) return;
+    if (!target) return;
+    if (setting !== "point-name" && setting !== "point-watch" && !isFinite(v)) return;
     if (setting === "poll-interval") {
       if (!Number.isInteger(v) || v < 200) { setNotice("全局轮询间隔至少 200 ms。"); renderMaster(); return; }
       target.pollIntervalMs = Math.min(3600000, v);
@@ -1266,6 +1311,25 @@ document.addEventListener("change", function (ev) {
       target.watch.forEach(function (w) {
         if (w.id === el.getAttribute("data-id")) w.pollIntervalMs = Math.max(0, Math.min(3600000, Math.round(v)));
       });
+    } else if (setting === "point-name" || setting === "point-watch" || setting === "point-interval") {
+      var pa = el.getAttribute("data-area");
+      var paddr = Number(el.getAttribute("data-addr"));
+      var entry = null;
+      target.watch.forEach(function (w) { if (w.area === pa && w.address === paddr) entry = w; });
+      if (!entry) {
+        entry = {id: uid(), area: pa, address: paddr, name: "", pollIntervalMs: 0, enabled: false};
+        target.watch.push(entry);
+      }
+      if (setting === "point-name") entry.name = String(el.value || "").trim().slice(0, 60);
+      if (setting === "point-watch") entry.enabled = !!el.checked;
+      if (setting === "point-interval") {
+        entry.pollIntervalMs = isFinite(v) ? Math.max(0, Math.min(3600000, Math.round(v))) : 0;
+      }
+      if (!entry.name && entry.enabled === false && !entry.pollIntervalMs) {
+        target.watch = target.watch.filter(function (w) { return w.id !== entry.id; });
+      }
+      setNotice(AREA[pa].label + " " + paddr + " 设定已保存" +
+        (entry.enabled ? "，监视轮询间隔 " + (entry.pollIntervalMs || "跟随全局") + " ms。" : "。"));
     }
     S.cfg = next;
     saveQuietDebounced();
@@ -1343,8 +1407,9 @@ document.addEventListener("submit", function (ev) {
       });
   } else if (kind === "scan-write-holding") {
     var wv = Number(fd.wv);
-    if (S.writeTarget && Number.isInteger(wv) && wv >= 0 && wv <= 65535) {
-      writeCard("holding", S.writeTarget.address, wv);
+    var waddr2 = Number(form.getAttribute("data-addr"));
+    if (Number.isInteger(waddr2) && Number.isInteger(wv) && wv >= 0 && wv <= 65535) {
+      writeCard("holding", waddr2, wv);
     } else {
       setNotice("寄存器值要在 0~65535。");
     }
@@ -1356,15 +1421,18 @@ document.addEventListener("submit", function (ev) {
       setNotice("监视点位地址要在 0~65535。");
       return;
     }
-    if (master.watch.some(function (x) { return x.area === warea && x.address === waddr; })) {
-      setNotice("已经有监视点位 " + AREA[warea].label + " " + waddr + " 了。");
-      return;
-    }
     var nextW = clone(S.cfg);
     nextW.masters.forEach(function (m) {
-      if (m.id === master.id) {
+      if (m.id !== master.id) return;
+      var existingW = null;
+      m.watch.forEach(function (x) { if (x.area === warea && x.address === waddr) existingW = x; });
+      if (existingW) {
+        existingW.enabled = true;
+        if (String(fd.wname || "").trim()) existingW.name = String(fd.wname || "").trim();
+        existingW.pollIntervalMs = Number.isInteger(winterval) && winterval >= 0 ? winterval : 0;
+      } else {
         m.watch.push({id: uid(), area: warea, address: waddr, name: String(fd.wname || "").trim(),
-          pollIntervalMs: Number.isInteger(winterval) && winterval >= 0 ? winterval : 0});
+          pollIntervalMs: Number.isInteger(winterval) && winterval >= 0 ? winterval : 0, enabled: true});
       }
     });
     saveConfig(nextW, "监视点位已添加并保存。", true);
@@ -1578,7 +1646,7 @@ $("btnExportCsv").addEventListener("click", function () {
 });
 function refreshState() {
   return api("/api/state").then(function (data) {
-    S.cfg = data.config;
+    if (!S.cfgDirty) S.cfg = data.config;
     S.values = data.values || {};
     S.version = data.version;
     S.webPort = data.webPort;

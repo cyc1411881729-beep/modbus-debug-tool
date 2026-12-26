@@ -99,3 +99,5 @@ button.scan-cell{cursor:pointer}
 .small-input{width:96px;border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:8px 12px}
 .watch-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:8px 0;border-bottom:1px solid var(--border)}
 .watch-row:last-child{border-bottom:0}
+.point-name{width:160px;padding:6px 8px}
+.master-point-row .bigval{font-size:20px}
