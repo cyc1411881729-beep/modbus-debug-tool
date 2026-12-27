@@ -9,8 +9,8 @@
     <h1>Modbus 调试工具</h1>
     <span class="version-badge" id="versionBadge" title="程序版本号，每次修改递增">版本 __PROGRAM_VERSION__</span>
     <span style="margin-left:auto" class="flexwrap">
-      <button type="button" id="btnExportAll" class="btn">⬇ 导出</button>
-      <button type="button" id="btnImportAll" class="btn">⬆ 导入</button>
+      <button type="button" id="btnExportAll" class="btn" title="导出整份配置：所有主站、从站设备及点位">⬇ 导出全部设备</button>
+      <button type="button" id="btnImportAll" class="btn" title="导入整份配置：所有主站、从站设备及点位（替换当前配置）">⬆ 导入全部设备</button>
       <span class="meta" id="saveStatus" role="status">加载中…</span>
     </span>
   </header>
@@ -39,8 +39,9 @@
       <div class="flexwrap">
         <h2>主站调试</h2>
         <span style="margin-left:auto" class="flexwrap">
-          <button type="button" class="btn" data-action="export-masters">导出连接 YAML</button>
-          <button type="button" class="btn" data-action="import-masters">导入连接 YAML</button>
+          <button type="button" class="btn" id="btnExportMasterPoints" data-action="export-master-points" title="只导出当前主站设备、当前选中区的点位设置">导出本区点位 YAML</button>
+          <button type="button" class="btn" data-action="import-master-points" title="把点位 YAML 导入当前主站设备，同区同地址覆盖，其他区不动">导入点位 YAML</button>
+          <button type="button" class="btn-primary" data-action="add-master-point" title="在当前选中区新增点位设置（地址已有设置时保存即修改）">＋ 新增点位</button>
         </span>
       </div>
       <div id="masterBody"></div>

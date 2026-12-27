@@ -216,7 +216,7 @@ function renderSlaveCard() {
       connBadgeHtml(m) +
       '<span style="margin-left:auto" class="flexwrap">' +
       masterConnToggleHtml(m) +
-      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '">导出 YAML</button>' +
+      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '" title="只导出这台主站设备，含它的全部点位设置">导出本设备 YAML（含点位）</button>' +
       '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>' +
       '<div class="area-grid">' + AREAS.map(function (a) {
         var range = m.scan[a];
@@ -240,7 +240,7 @@ function renderSlaveCard() {
     '<button type="button" class="' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "btn-primary" : "btn") +
     '" data-action="pause-slave">' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "▶ 继续模拟" : "⏸ 暂停模拟") + "</button>" +
     '<button type="button" class="btn" data-action="reset-values">重置数值</button>' +
-    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '">导出 YAML</button>' +
+    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '" title="只导出这台从站设备，含它的全部点位">导出本设备 YAML（含点位）</button>' +
     '<button type="button" class="btn" data-action="edit-slave">编辑设备</button></span></div>';
   if (slave.port < 1024) {
     html += '<p class="warn-text">提示：' + slave.port + " 是特权端口，Linux/macOS 上运行可能要 sudo，或者把端口改成 1502 这类高端口（主站那边也要改一致）。</p>";
@@ -562,6 +562,11 @@ function renderMaster() {
     return;
   }
   var area = S.area;
+  var exportBtn = $("btnExportMasterPoints");
+  if (exportBtn) {
+    exportBtn.title = "只导出主站「" + master.name + "」" + AREA[area].label + "区的 " +
+      master.watch.filter(function (w) { return w.area === area; }).length + " 个点位设置";
+  }
   var range = master.scan[area];
   var res = S.scanResults[area];
   var html = '<div class="flexwrap" style="align-items:flex-end">' +
@@ -601,15 +606,6 @@ function renderMaster() {
   cardAddrs.slice(S.masterPage * mPageSize, S.masterPage * mPageSize + mPageSize)
     .forEach(function (c) { html += masterPointCardHtml(master, area, c.addr, c.outside); });
   html += "</div>" + (cardAddrs.length > mPageSize ? pagerHtml(cardAddrs.length, mPageSize, "master") : "") +
-    '<form data-form="watch-add" class="form-grid" style="grid-template-columns:repeat(2,1fr)">' +
-    '<input type="hidden" name="warea" value="' + area + '">' +
-    '<label><span class="label">添加点位设置地址（' + AREA[area].label + '）</span>' +
-    '<input name="waddr" type="number" min="0" max="65535" value="0" class="input"></label>' +
-    '<label><span class="label">名称</span><input name="wname" type="text" maxlength="60" placeholder="如 产量" class="input"></label>' +
-    '<label><span class="label">间隔 ms（0=按开始间隔）</span><input name="winterval" type="number" min="0" max="3600000" step="100" value="0" class="input"></label>' +
-    '<label><span class="label">小数点（0~6）</span><input name="wdecimals" type="number" min="0" max="6" step="1" value="0" class="input"></label>' +
-    '<label><span class="label">单位</span><input name="wunit" type="text" maxlength="16" placeholder="如 ℃" class="input"></label>' +
-    '<div style="display:flex;align-items:flex-end"><button type="submit" class="btn" style="width:100%">添加点位设置</button></div></form>' +
     "</div>";
   var fcOptions = [[1, "FC01 读线圈"], [2, "FC02 读离散输入"], [3, "FC03 读保持寄存器"], [4, "FC04 读输入寄存器"],
     [5, "FC05 写单个线圈"], [6, "FC06 写单个寄存器"], [15, "FC15 写多个线圈"], [16, "FC16 写多个寄存器"]];
@@ -1030,45 +1026,70 @@ function renderPointEditor() {
     "</div></form>";
   $("modalRoot").innerHTML = modalHtml((p ? "编辑" : "新增") + AREA[area].label + "点位 · " + slave.name, html);
 }
-function openMasterPointEditor(area, addr) {
-  S.editor = {type: "master-point", area: area, address: addr, error: "", confirmClear: false};
+function openMasterPointEditor(area, addr, isNew) {
+  S.editor = {type: "master-point", area: area, address: addr, isNew: !!isNew,
+    form: null, error: "", confirmClear: false};
   renderMasterPointEditor();
+}
+function openAddMasterPoint() {
+  var master = curMaster();
+  if (!master) { setNotice("还没有主站设备，点「添加设备」选主站添加。"); return; }
+  var area = S.area, range = master.scan[area], addr = range.start;
+  // 默认填扫描范围内第一个还没有点位设置的地址
+  for (var i = 0; i < range.count; i++) {
+    if (!watchAt(master, area, range.start + i)) { addr = range.start + i; break; }
+  }
+  openMasterPointEditor(area, addr, true);
 }
 function renderMasterPointEditor() {
   var ed = S.editor;
   var master = curMaster();
   var area = ed.area, addr = ed.address;
-  var w = watchAt(master, area, addr);
+  var w = ed.isNew ? null : watchAt(master, area, addr);
   var local = localPointForMaster(master, area, addr);
   var bit = AREA[area].bit;
+  var f = ed.form || {};  // 校验失败重渲染时保留刚填的值
+  function val(key, fallback) { return f[key] !== undefined ? f[key] : fallback; }
   var html = '<form data-form="master-point-save" class="modal-form">' +
-    '<p class="desc" style="margin:0">' + AREA[area].label + " · 地址 " + addr +
-    "（参考地址 " + refAddr(area, addr) + "）" +
+    '<p class="desc" style="margin:0">' + AREA[area].label + "区" +
+    (ed.isNew ? " · 新增点位设置（地址已有设置时，保存即修改那个点位）"
+              : " · 地址 " + addr + "（参考地址 " + refAddr(area, addr) + "）") +
     (AREA[area].writable ? "" : " · 只读区") + "</p>" +
-    '<div class="modal-grid">' +
-    '<label class="span2"><span class="label">名称</span>' +
-    '<input name="name" type="text" maxlength="60" value="' + esc(w && w.name ? w.name : "") +
-    '" placeholder="' + esc(local && local.name ? local.name : "点位 " + addr) + '" class="input"></label>';
+    '<div class="modal-grid">';
+  if (ed.isNew) {
+    html += '<label><span class="label">地址（0 起，' + refAddr(area, 0) + ' 对应 0）</span>' +
+      '<input name="address" type="number" min="0" max="65535" value="' +
+      esc(val("address", addr)) + '" class="input"></label>';
+  }
+  html += '<label' + (ed.isNew ? "" : ' class="span2"') + '><span class="label">名称</span>' +
+    '<input name="name" type="text" maxlength="60" value="' +
+    esc(val("name", w && w.name ? w.name : "")) +
+    '" placeholder="' + esc(local && local.name ? local.name : "如 产量计数器") + '" class="input"></label>';
   if (!bit) {
     html += '<label><span class="label">小数点位数（0~6）</span>' +
-      '<input name="decimals" type="number" min="0" max="6" step="1" value="' + pointDecimals(w) + '" class="input"></label>' +
+      '<input name="decimals" type="number" min="0" max="6" step="1" value="' +
+      esc(val("decimals", pointDecimals(w))) + '" class="input"></label>' +
       '<label><span class="label">单位</span>' +
-      '<input name="unit" type="text" maxlength="16" value="' + esc(w && w.unit ? w.unit : "") +
+      '<input name="unit" type="text" maxlength="16" value="' +
+      esc(val("unit", w && w.unit ? w.unit : "")) +
       '" placeholder="如 ℃" class="input"></label>';
   }
   html += '<label><span class="label">轮询间隔 ms（0=按开始轮询间隔 ' + master.pollIntervalMs + '，都为 0 不轮询）</span>' +
     '<input name="pollIntervalMs" type="number" min="0" max="3600000" step="100" value="' +
-    (w ? w.pollIntervalMs : 0) + '" class="input"></label>' +
+    esc(val("pollIntervalMs", w ? w.pollIntervalMs : 0)) + '" class="input"></label>' +
     '</div>' +
     (bit ? "" : '<p class="desc">显示值 = 原始值 / 10^小数点（如原始 250、小数点 1 显示 25.0），写入时按显示值反算回原始整数。</p>') +
     (ed.error ? '<p class="error-text">' + esc(ed.error) + "</p>" : "") +
-    '<div class="flexwrap"><button type="submit" class="btn-primary">保存设置</button>' +
+    '<div class="flexwrap"><button type="submit" class="btn-primary">' +
+    (ed.isNew ? "保存点位" : "保存设置") + "</button>" +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
     (w ? '<button type="button" class="btn-danger" style="margin-left:auto" data-action="clear-master-point">' +
       (ed.confirmClear ? "确认清除设定" : "清除设定") + "</button>" : "") +
     "</div></form>";
   var titleName = w && w.name ? w.name : (local && local.name ? local.name : "点位 " + addr);
-  $("modalRoot").innerHTML = modalHtml("编辑点位 · " + titleName + "（" + refAddr(area, addr) + "）", html);
+  $("modalRoot").innerHTML = modalHtml(ed.isNew
+    ? "新增" + AREA[area].label + "点位 · " + master.name
+    : "编辑点位 · " + titleName + "（" + refAddr(area, addr) + "）", html);
 }
 function deviceFormDefaults(deviceType, device) {
   if (device) return clone(device);
@@ -1178,7 +1199,7 @@ function renderDeviceEditor() {
       '<div class="flexwrap" style="margin-top:8px">' +
       '<label class="btn" style="cursor:pointer">导入 YAML 文件' +
       '<input type="file" id="deviceYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的设备 YAML 文件" class="hidden"></label>' +
-      '<button type="button" class="btn" data-action="export-device-yaml-text">导出设备 YAML</button></div>' +
+      '<button type="button" class="btn" data-action="export-device-yaml-text">导出本设备 YAML（含点位）</button></div>' +
       '<textarea id="deviceYamlText" class="yaml-text" aria-label="设备 YAML" spellcheck="false" placeholder="加载 YAML 中…">' +
       esc(ed.yaml) + "</textarea>";
   }
@@ -1311,34 +1332,36 @@ function renderMasterEditor() {
     "</div></form>";
   $("modalRoot").innerHTML = modalHtml(m ? "编辑连接 · " + m.name : "添加连接", html);
 }
-function openImportMasters() {
-  S.editor = {type: "import-masters", text: "", mode: "append", error: ""};
-  renderImportMasters();
+function openImportMasterPoints() {
+  var master = curMaster();
+  if (!master) { setNotice("还没有主站设备，点「添加设备」选主站添加。"); return; }
+  S.editor = {type: "import-master-points", text: "", error: ""};
+  renderImportMasterPoints();
 }
-function renderImportMasters() {
+function renderImportMasterPoints() {
   var ed = S.editor;
-  var html = '<p class="desc">粘贴导出的连接 YAML，或选择 .yaml 文件。扫描范围、开始轮询间隔、点位设置都会一起导入并保存。</p>' +
+  var master = curMaster();
+  var html = '<p class="desc">把点位 YAML 导入当前主站设备「' + esc(master.name) +
+    "」。粘贴「导出本区点位 YAML」导出的内容，或选择 .yaml 文件；" +
+    "同区同地址覆盖，其他区的点位不动。当前选中区是" + AREA[S.area].label +
+    "，YAML 里没写 area 的点位按这个区导入。</p>" +
     '<div class="flexwrap" style="margin-top:8px">' +
     '<label class="btn" style="cursor:pointer">选择 YAML 文件' +
-    '<input type="file" id="masterYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的连接 YAML 文件" class="hidden"></label>' +
-    '<label style="display:flex;align-items:center;gap:4px;font-size:14px"><input type="radio" name="masterImportMode" value="append"' +
-    (ed.mode === "append" ? " checked" : "") + ">追加到现有连接</label>" +
-    '<label style="display:flex;align-items:center;gap:4px;font-size:14px"><input type="radio" name="masterImportMode" value="replace"' +
-    (ed.mode === "replace" ? " checked" : "") + ">替换全部连接</label></div>" +
-    '<textarea id="masterYamlText" class="yaml-text" style="height:224px" aria-label="粘贴要导入的连接 YAML" spellcheck="false" ' +
-    'placeholder="masters:&#10;  - name: PLC&#10;    host: 192.168.1.10&#10;    port: 502&#10;    unit_id: 1">' +
+    '<input type="file" id="masterPointsYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的点位 YAML 文件" class="hidden"></label></div>' +
+    '<textarea id="masterPointsYamlText" class="yaml-text" style="height:224px" aria-label="粘贴要导入的点位 YAML" spellcheck="false" ' +
+    'placeholder="area: holding&#10;points:&#10;  - address: 10&#10;    name: 产量计数器&#10;    poll_interval_ms: 1000&#10;    decimals: 1&#10;    unit: 个">' +
     esc(ed.text) + "</textarea>" +
     (ed.error ? '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap" style="margin-top:12px">' +
-    '<button type="button" class="btn-primary" data-action="do-import-masters">导入连接</button>' +
+    '<button type="button" class="btn-primary" data-action="do-import-master-points">导入点位</button>' +
     '<button type="button" class="btn" data-action="close-editor">取消</button></div>';
-  $("modalRoot").innerHTML = modalHtml("导入主站连接 YAML", html, true);
-  var fileInput = $("masterYamlFile");
+  $("modalRoot").innerHTML = modalHtml("导入点位 YAML · " + master.name, html, true);
+  var fileInput = $("masterPointsYamlFile");
   if (fileInput) {
     fileInput.addEventListener("change", function (ev) {
       var file = ev.target.files && ev.target.files[0];
       if (!file) return;
-      file.text().then(function (text) { ed.text = text; renderImportMasters(); });
+      file.text().then(function (text) { ed.text = text; ed.error = ""; renderImportMasterPoints(); });
     });
   }
 }
@@ -1423,7 +1446,7 @@ document.addEventListener("click", function (ev) {
   } else if (action === "export-device") {
     var dtype = btn.getAttribute("data-type") || "slave";
     downloadUrl("/api/devices/" + dtype + "/" + encodeURIComponent(btn.getAttribute("data-id")) + ".yaml");
-    setNotice("已导出" + (dtype === "master" ? "主站" : "从站") + "设备 YAML，在「添加设备」里选" + (dtype === "master" ? "主站" : "从站") + "导入就能加回来。");
+    setNotice("已导出本设备 YAML（含点位）：这台" + (dtype === "master" ? "主站的全部点位设置" : "从站的全部点位") + "都在里面，在「添加设备」里选" + (dtype === "master" ? "主站" : "从站") + "导入就能加回来。");
   } else if (action === "select-area") {
     S.area = btn.getAttribute("data-area");
     S.rangeStart = 0;
@@ -1488,28 +1511,36 @@ document.addEventListener("click", function (ev) {
     openMasterEditor(null);
   } else if (action === "edit-master") {
     openMasterEditor(master);
-  } else if (action === "export-masters") {
-    downloadUrl("/api/masters.yaml");
-    setNotice("已导出全部主站连接 YAML（含扫描范围、轮询间隔、点位设置）。");
-  } else if (action === "import-masters") {
-    openImportMasters();
-  } else if (action === "do-import-masters") {
+  } else if (action === "export-master-points") {
+    if (!master) { setNotice("还没有主站设备，点「添加设备」选主站添加。"); return; }
+    var exportCount = master.watch.filter(function (w) { return w.area === S.area; }).length;
+    downloadUrl("/api/masters/" + encodeURIComponent(master.id) +
+      "/points.yaml?area=" + encodeURIComponent(S.area));
+    setNotice("已导出本区点位 YAML：主站「" + master.name + "」" + AREA[S.area].label +
+      "区共 " + exportCount + " 个点位设置（只含这个区，不含其他区和连接参数）。");
+  } else if (action === "import-master-points") {
+    openImportMasterPoints();
+  } else if (action === "add-master-point") {
+    openAddMasterPoint();
+  } else if (action === "do-import-master-points") {
     var ed = S.editor;
-    var text = $("masterYamlText").value;
-    var modeEl = document.querySelector('input[name="masterImportMode"]:checked');
-    var mode = modeEl ? modeEl.value : "append";
-    api("/api/masters-yaml", {yaml: text, mode: mode}).then(function (data) {
+    var text = $("masterPointsYamlText").value;
+    if (!text.trim()) {
+      ed.error = "内容是空的，先粘贴或选择文件。"; ed.text = text;
+      renderImportMasterPoints(); return;
+    }
+    api("/api/masters/" + encodeURIComponent(master.id) + "/points-yaml",
+        {yaml: text, area: S.area}).then(function (data) {
       applyServerConfig(data.config, data.warnings);
-      S.masterId = S.cfg.ui.masterId || S.masterId;
-      S.logScope = {kind: "master", id: S.masterId};
       closeEditor();
-      setNotice("主站连接已导入并保存（含扫描/轮询/点位设置）。");
+      setNotice("点位已导入主站「" + master.name + "」并保存：" + data.summary +
+        "（新增 " + data.added + " 个、覆盖同地址 " + data.overwritten + " 个，其他区不动）。");
       renderAll();
       pollLogs();
     }).catch(function (e) {
-      ed.error = e.message;
+      ed.error = "导入失败：" + e.message;
       ed.text = text;
-      renderImportMasters();
+      renderImportMasterPoints();
     });
   } else if (action === "scan-area") {
     scanArea(btn.getAttribute("data-area"), false);
@@ -1873,16 +1904,26 @@ document.addEventListener("submit", function (ev) {
     writeCard("coil", Number(form.getAttribute("data-addr")), Number(fd.wv) ? 1 : 0);
   } else if (kind === "master-point-save") {
     var edm2 = S.editor;
-    var mArea = edm2.area, mAddr = edm2.address;
+    var mArea = edm2.area;
+    var mAddr = edm2.isNew ? Number(fd.address) : edm2.address;
     var mName = String(fd.name || "").trim().slice(0, 60);
     var mDec = AREA[mArea].bit ? 0 : Number(fd.decimals);
     var mUnit = AREA[mArea].bit ? "" : String(fd.unit || "").trim().slice(0, 16);
     var mInterval = Number(fd.pollIntervalMs);
-    function failMp(msg) { edm2.error = msg; renderMasterPointEditor(); }
+    function failMp(msg) {
+      edm2.error = msg;
+      edm2.form = {address: fd.address, name: fd.name, decimals: fd.decimals,
+        unit: fd.unit, pollIntervalMs: fd.pollIntervalMs};
+      renderMasterPointEditor();
+    }
+    if (!Number.isInteger(mAddr) || mAddr < 0 || mAddr > 65535) {
+      failMp("地址要在 0~65535（协议地址，0 起）。"); return;
+    }
     if (!Number.isInteger(mDec) || mDec < 0 || mDec > 6) { failMp("小数点位数要在 0~6。"); return; }
     if (!Number.isInteger(mInterval) || mInterval < 0 || mInterval > 3600000) {
       failMp("轮询间隔要在 0~3600000 ms（0=按开始轮询间隔，都为 0 不轮询）。"); return;
     }
+    var existedBefore = !!watchAt(master, mArea, mAddr);
     var nextMp = clone(S.cfg);
     var savedEntry = null;
     nextMp.masters.forEach(function (m) {
@@ -1898,15 +1939,37 @@ document.addEventListener("submit", function (ev) {
       entry.decimals = mDec;
       entry.unit = mUnit;
       entry.pollIntervalMs = mInterval;
-      if (!entry.name && !entry.pollIntervalMs && !entry.decimals && !entry.unit) {
+      // 编辑已有卡片时全部清空 = 清除设定；新增点位即使全空也保留，
+      // 这样范围外地址的卡片会出现、导出本区点位也能带上它
+      if (!edm2.isNew && !entry.name && !entry.pollIntervalMs && !entry.decimals && !entry.unit) {
         m.watch = m.watch.filter(function (x) { return x.id !== entry.id; });
         entry = null;
       }
       savedEntry = entry;
+      // 跳到这张卡片所在页（扫描范围内按地址，范围外在卡片列表末尾）
+      var range = m.scan[mArea];
+      if (mAddr >= range.start && mAddr < range.start + range.count) {
+        S.masterPage = Math.floor((mAddr - range.start) / 10);
+      } else {
+        var outsideIdx = 0, pos = -1;
+        m.watch.forEach(function (x) {
+          if (x.area === mArea && (x.address < range.start || x.address >= range.start + range.count)) {
+            if (x.address === mAddr) pos = outsideIdx;
+            outsideIdx++;
+          }
+        });
+        if (pos >= 0) S.masterPage = Math.floor((range.count + pos) / 10);
+      }
     });
     closeEditor();
-    saveConfig(nextMp, AREA[mArea].label + " " + mAddr + " 设置已保存" +
-      (mInterval ? "，轮询间隔 " + mInterval + " ms。" : "，间隔按开始轮询设置。"), true)
+    var saveMsg = edm2.isNew
+      ? (existedBefore
+          ? AREA[mArea].label + "地址 " + mAddr + " 已有点位设置，已修改该点位并保存。"
+          : "已新增" + AREA[mArea].label + "点位 " + mAddr +
+            (mName ? "「" + mName + "」" : "") + "并保存。")
+      : AREA[mArea].label + " " + mAddr + " 设置已保存" +
+        (mInterval ? "，轮询间隔 " + mInterval + " ms。" : "，间隔按开始轮询设置。");
+    saveConfig(nextMp, saveMsg, true)
       .then(function () {
         if (S.polling && savedEntry) {
           // 改了间隔就按新间隔重新排该组下一次（保存后立即生效）
@@ -1915,32 +1978,6 @@ document.addEventListener("submit", function (ev) {
         }
         renderMaster();
       });
-  } else if (kind === "watch-add") {
-    var warea = fd.warea;
-    var waddr = Number(fd.waddr);
-    var winterval = Number(fd.winterval);
-    if (!Number.isInteger(waddr) || waddr < 0 || waddr > 65535) {
-      setNotice("点位地址要在 0~65535。");
-      return;
-    }
-    var nextW = clone(S.cfg);
-    nextW.masters.forEach(function (m) {
-      if (m.id !== master.id) return;
-      var existingW = null;
-      m.watch.forEach(function (x) { if (x.area === warea && x.address === waddr) existingW = x; });
-      var wdec2 = Math.max(0, Math.min(6, Math.round(Number(fd.wdecimals) || 0)));
-      if (existingW) {
-        if (String(fd.wname || "").trim()) existingW.name = String(fd.wname || "").trim();
-        existingW.pollIntervalMs = Number.isInteger(winterval) && winterval >= 0 ? winterval : 0;
-        existingW.decimals = wdec2;
-        existingW.unit = String(fd.wunit || "").trim().slice(0, 16);
-      } else {
-        m.watch.push({id: uid(), area: warea, address: waddr, name: String(fd.wname || "").trim(),
-          pollIntervalMs: Number.isInteger(winterval) && winterval >= 0 ? winterval : 0,
-          decimals: wdec2, unit: String(fd.wunit || "").trim().slice(0, 16)});
-      }
-    });
-    saveConfig(nextW, "点位设置已添加并保存。", true);
   } else if (kind === "point-save") {
     var ed = S.editor;
     var areaP = ed.area;
@@ -2065,7 +2102,7 @@ function openImportAll() {
 }
 function renderImportAll() {
   var ed = S.editor;
-  var html = '<p class="desc">导入整份配置（所有主从站及点位），会替换当前配置。支持 YAML（推荐）、旧 JSON，或点位 CSV。' +
+  var html = '<p class="desc">导入全部设备（整份配置：所有主从站及点位），会替换当前配置。支持 YAML（推荐）、旧 JSON，或点位 CSV。' +
     '配置保存在 <code>' + esc(S.configFile || "modbus_config.yaml") + '</code>，接口文档在 <code>/docs</code>。</p>' +
     '<div class="flexwrap" style="margin-top:8px">' +
     '<label class="btn" style="cursor:pointer">选择 YAML / JSON / CSV 文件' +
@@ -2085,7 +2122,7 @@ function renderImportAll() {
     '<input name="webPort" type="number" min="1" max="65535" value="' + (S.cfg ? S.cfg.webPort : 8080) +
     '" class="input webport-input"></label>' +
     '<button type="submit" class="btn">保存端口</button></form>';
-  $("modalRoot").innerHTML = modalHtml("导入整份配置", html, true);
+  $("modalRoot").innerHTML = modalHtml("导入全部设备（整份配置）", html, true);
   var fileInput = $("importAllFile");
   if (fileInput) {
     fileInput.addEventListener("change", function (ev) {
@@ -2116,7 +2153,7 @@ function renderImportAll() {
 }
 $("btnExportAll").addEventListener("click", function () {
   downloadUrl("/api/config.yaml");
-  setNotice("已导出整份配置 YAML（所有主从站及点位）。");
+  setNotice("已导出全部设备 YAML（整份配置：所有主站、从站及点位）。");
 });
 $("btnImportAll").addEventListener("click", openImportAll);
 function applyState(data) {

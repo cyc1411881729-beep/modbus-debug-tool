@@ -2,7 +2,7 @@
 import random
 import re
 
-from ..constants import AREAS, COUNT_KEY
+from ..constants import AREA_LABEL, AREAS, BIT_AREAS, COUNT_KEY
 from .model import AREA_ALIASES, BEHAVIOR_ALIASES, YAML_HEADER, sanitize_config, sanitize_master
 from .yamlio import yaml_dump, yaml_load
 
@@ -389,7 +389,7 @@ def parse_master_yaml(text):
     raw = _pick(root, "device", "master")
     if raw is None and isinstance(root.get("masters"), list):
         if len(root["masters"]) != 1:
-            raise ValueError("这个 YAML 里有 %d 个主站；添加单个设备请只保留一个，或用「导入连接 YAML」批量导入。"
+            raise ValueError("这个 YAML 里有 %d 个主站；添加单个设备请只保留一个，或用顶部「导入全部设备」导入整份配置。"
                              % len(root["masters"]))
         raw = root["masters"][0]
     if raw is None:
@@ -410,3 +410,118 @@ def parse_master_yaml(text):
     if m.get("protocol", "tcp") not in ("tcp", "rtu"):
         raise ValueError("protocol 只能是 tcp（标准 Modbus TCP）或 rtu（TCP 转 RTU）。")
     return sanitize_master(_master_from_yaml(m), set())
+
+
+def master_area_points_to_yaml(master, area):
+    """只导出一台主站设备、一个区的点位设置（watch 中该 area 的条目）。
+
+    导入导出层级：顶部=全部设备，设备详情=本设备（含全部点位），
+    主站调试=当前主站当前选中区的点位设置。
+    """
+    if area not in AREAS:
+        raise ValueError("area 只能是 coil / discrete / holding / input。")
+    own = [w for w in master.get("watch", []) if w.get("area") == area]
+    own.sort(key=lambda w: w["address"])
+    header = (
+        "# 主站本区点位导出：设备「%s」（%s:%d，Unit ID %d），%s区（area: %s），共 %d 个点位设置\n"
+        "# 只含这个区的点位设置，不含设备连接参数、扫描范围和其他区的点位。\n"
+        "# 导入：在主站调试点「导入点位 YAML」，导入到当前主站设备；同区同地址覆盖，其他区点位不动。\n"
+        "# poll_interval_ms 轮询间隔（0=按开始轮询间隔，都为 0 不轮询）；decimals 小数点位数；unit 单位\n"
+        % (master["name"], master["host"], master["port"], master["unitId"],
+           AREA_LABEL[area], area, len(own)))
+    doc = {
+        "device_name": master["name"],
+        "area": area,
+        "points": [{"address": w["address"], "name": w.get("name", ""),
+                    "poll_interval_ms": w.get("pollIntervalMs", 0),
+                    "decimals": w.get("decimals", 0),
+                    "unit": w.get("unit", "")} for w in own],
+    }
+    return header + yaml_dump(doc)
+
+
+def _strict_int(value, label, lo, hi):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or int(value) != value or not (lo <= value <= hi):
+        raise ValueError("%s 要在 %d~%d，写的是 %s。" % (label, lo, hi, value))
+    return int(value)
+
+
+def _area_from_raw(raw, default_area):
+    if raw is None or raw == "":
+        return default_area
+    text = str(raw).strip()
+    area = AREA_ALIASES.get(text.lower()) or AREA_ALIASES.get(text)
+    if not area:
+        raise ValueError("area「%s」看不懂，只能是 coil 线圈 / discrete 离散输入 / "
+                         "holding 保持寄存器 / input 输入寄存器。" % text)
+    return area
+
+
+def parse_master_points_yaml(text, default_area=None):
+    """主站本区点位 YAML -> 点位设置列表（内部 watch 字段，无 id）。
+
+    容忍别名：points/watch、address/addr、poll_interval_ms/pollIntervalMs/
+    interval_ms、decimals/decimal_places、中文区名等。每条点位可自带 area，
+    没写用顶层 area，再没写用 default_area（当前选中区）。
+    校验失败抛 ValueError，调用方不得写配置。
+    """
+    if default_area is not None and default_area not in AREAS:
+        raise ValueError("area 只能是 coil / discrete / holding / input。")
+    doc = yaml_load(text)
+    items = None
+    doc_area = None
+    if isinstance(doc, list):
+        items = doc
+    elif isinstance(doc, dict):
+        doc_area = _pick(doc, "area", "区")
+        for key in ("points", "watch", "items", "点位"):
+            if isinstance(doc.get(key), list):
+                items = doc[key]
+                break
+        if items is None and isinstance(doc.get("device"), dict):
+            device = doc["device"]
+            doc_area = doc_area if doc_area is not None else _pick(device, "area", "区")
+            for key in ("watch", "points"):
+                if isinstance(device.get(key), list):
+                    items = device[key]
+                    break
+        if items is None and _pick(doc, "address", "addr", "地址") is not None:
+            items = [doc]
+    if items is None:
+        raise ValueError("没找到点位列表。YAML 应该像导出的那样有 points: 列表，"
+                         "每条写 address / name / poll_interval_ms / decimals / unit。")
+    top_area = _area_from_raw(doc_area, default_area)
+    entries = []
+    seen = set()
+    for idx, raw in enumerate(items, 1):
+        if not isinstance(raw, dict):
+            raise ValueError("第 %d 条点位不是对象，应该写 address / name 等字段。" % idx)
+        area = _area_from_raw(_pick(raw, "area", "区"), top_area)
+        if not area:
+            raise ValueError("第 %d 条点位没写 area，也没有当前区可套用。" % idx)
+        address_raw = _pick(raw, "address", "addr", "地址")
+        if address_raw is None:
+            raise ValueError("第 %d 条点位缺 address（地址）。" % idx)
+        address = _strict_int(address_raw, "第 %d 条点位 address" % idx, 0, 65535)
+        key = (area, address)
+        if key in seen:
+            raise ValueError("点位重复：%s 地址 %d 写了两次。" % (AREA_LABEL[area], address))
+        seen.add(key)
+        poll_raw = _pick(raw, "poll_interval_ms", "pollIntervalMs", "interval_ms",
+                         "interval", "轮询间隔")
+        poll = 0 if poll_raw is None else _strict_int(
+            poll_raw, "第 %d 条点位 poll_interval_ms" % idx, 0, 3600000)
+        dec_raw = _pick(raw, "decimals", "decimal_places", "decimal", "小数点")
+        decimals = 0 if dec_raw is None else _strict_int(
+            dec_raw, "第 %d 条点位 decimals" % idx, 0, 6)
+        name_raw = _pick(raw, "name", "名称")
+        unit_raw = _pick(raw, "unit", "单位")
+        name = "" if name_raw is None else str(name_raw).strip()[:60]
+        unit = "" if unit_raw is None else str(unit_raw).strip()[:16]
+        if area in BIT_AREAS:
+            # 位区（线圈/离散输入）没有小数点和单位，和编辑弹窗一致
+            decimals, unit = 0, ""
+        entries.append({"area": area, "address": address, "name": name,
+                        "pollIntervalMs": poll, "decimals": decimals, "unit": unit})
+    return entries

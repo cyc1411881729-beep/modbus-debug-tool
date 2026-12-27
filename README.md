@@ -3,7 +3,7 @@
 一个本地运行的 Modbus 调试工具：既当从站模拟器，又当主站调试客户端。
 网页和接口全部由 **FastAPI** 提供（接口文档在 `/docs`），配置用 **YAML** 保存。
 
-当前版本：2026-12-27-ui-polish1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
+当前版本：2026-12-27-export-hierarchy1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
 
 ## 安装与运行
 
@@ -71,7 +71,18 @@ modbus-debug-tool/
   IP/端口/Unit ID/协议/四区数量，不用写 YAML）或 **YAML 导入/编辑**
   （粘贴或导入 `.yaml` 文件，可带点位/扫描设置）。示例见 `examples/`。
   单个设备可导出 YAML（带 `type: slave|master`），整份配置也可 YAML 导入/导出。
-- **界面布局**：顶部标题栏有「导出 / 导入」（整份配置：所有主从站及点位）；
+- **导入导出层级**（三层，按钮文案写清范围）：
+  顶部标题栏「导出全部设备 / 导入全部设备」= 整份配置（所有主站、从站及点位，
+  导入会替换当前配置）；设备详情「导出本设备 YAML（含点位）」= 只导出当前这台
+  设备（主站含全部点位设置 `watch`，从站含全部点位 `points`），在「添加设备」
+  里选对应类型导入即可加回；主站调试标题栏「导出本区点位 YAML / 导入点位 YAML /
+  ＋ 新增点位」= 只针对当前主站设备、当前选中的那个区（如选保持寄存器就只导出
+  保持寄存器的点位设置：地址/名称/轮询间隔/小数点/单位），导入到当前主站设备、
+  同区同地址覆盖、其他区点位不动，解析失败在弹窗内报错且不改配置。
+  新增点位也在主站调试标题栏（弹窗里选地址，区为当前选中区；地址已有设置时
+  保存即修改那个点位），卡片上的「编辑」改单个点位不变；主站区底部不再有
+  添加点位表单。旧的全部主站连接导入导出入口已从界面移除，后端旧接口保留兼容。
+- **界面布局**：顶部标题栏有「导出全部设备 / 导入全部设备」；
   下面依次是设备列表、设备详情（从站可暂停/继续该从站模拟，主站可手动
   断开连接/连接长连接）、四区选择（线圈 / 离散输入 / 保存寄存器 /
   输入寄存器）、点位卡片（每页 10 个，可快速选择第几页，名称可编辑）。
@@ -216,10 +227,14 @@ device:
 - `GET /api/state` 当前配置、实时数值、每点位修改/读取时间（`times` 从站、`masterTimes` 主站）和主站长连接状态（`masterConns`）、从站在线连接（`slaveConns`：对方 IP:端口/连接时间/时长/协议）
 - `GET /api/device-template?type=slave|master` 添加设备的 YAML 模板
 - `POST /api/device-yaml` 用 YAML 添加/编辑单个设备（body: `{type, yaml, existing_id}`）
-- `GET /api/devices/{slave|master}/{id}.yaml` 导出单个设备 YAML
-- `GET /api/config.yaml` / `GET /api/masters.yaml` 导出整份配置 / 全部主站 YAML
-- `POST /api/import` 导入整份配置（YAML/JSON/CSV）
-- `POST /api/masters-yaml` 批量导入主站连接 YAML（追加/替换）
+- `GET /api/devices/{slave|master}/{id}.yaml` 导出本设备 YAML（含点位）
+- `GET /api/masters/{id}/points.yaml?area=holding` 导出该主站一个区的点位设置 YAML
+- `POST /api/masters/{id}/points-yaml` 导入点位 YAML 到该主站（body: `{yaml, area}`，
+  同区同地址覆盖、其他区不动；area 是当前选中区，YAML 没写 area 时套用）
+- `GET /api/config.yaml` 导出全部设备（整份配置）
+- `POST /api/import` 导入全部设备（整份配置，YAML/JSON/CSV，替换当前配置）
+- 旧接口 `GET /api/masters.yaml`、`POST /api/masters-yaml`（全部主站连接导入导出）
+  保留兼容，界面上已无入口
 - `POST /api/master/scan` 主站扫描一个区域；`POST /api/master/write` 写线圈/保持寄存器
 - `POST /api/master/read-points` 一次请求读多个点位（同间隔轮询合并，地址间隔大自动分段）
 - `POST /api/master` 发送任意功能码

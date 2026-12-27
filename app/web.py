@@ -4,9 +4,11 @@ import random
 from pathlib import Path
 
 from . import PROGRAM_VERSION
-from .config.convert import (config_to_yaml, device_to_yaml, master_device_to_yaml,
-                             masters_to_yaml, parse_import_text, parse_master_yaml,
+from .config.convert import (config_to_yaml, device_to_yaml, master_area_points_to_yaml,
+                             master_device_to_yaml, masters_to_yaml, parse_import_text,
+                             parse_master_points_yaml, parse_master_yaml,
                              parse_masters_yaml, parse_slave_yaml)
+from .constants import AREA_LABEL, AREAS
 from .config.yamlio import yaml_dump
 from .default_config import EMBEDDED_CONFIG
 from . import logs as logs_module
@@ -105,6 +107,10 @@ def create_app(manager):
     class MastersYamlRequest(BaseModel):
         yaml: str = Field(max_length=5_000_000)
         mode: str = "append"
+
+    class MasterPointsYamlRequest(BaseModel):
+        yaml: str = Field(max_length=5_000_000)
+        area: str = "holding"  # 当前选中区，YAML 没写 area 时套用
 
     class SetValueRequest(BaseModel):
         slaveId: str
@@ -240,6 +246,60 @@ def create_app(manager):
                 headers={"Content-Disposition":
                          'attachment; filename="master_%s_%d.yaml"' % (master["host"], master["port"])})
         return fail("设备类型只能是 slave 或 master", 404)
+
+    @app.get("/api/masters/{master_id}/points.yaml",
+             summary="导出一台主站设备一个区的点位设置 YAML（主站调试本区点位）")
+    def api_master_points_yaml_export(master_id: str, area: str = Query("holding")):
+        if area not in AREAS:
+            return fail("area 只能是 coil / discrete / holding / input")
+        master = next((m for m in manager.config["masters"] if m["id"] == master_id), None)
+        if master is None:
+            return fail("主站设备不存在", 404)
+        return PlainTextResponse(
+            master_area_points_to_yaml(master, area),
+            media_type="text/yaml; charset=utf-8",
+            headers={"Content-Disposition":
+                     'attachment; filename="master_%s_%s_points.yaml"'
+                     % (master["host"], area)})
+
+    @app.post("/api/masters/{master_id}/points-yaml",
+              summary="导入点位 YAML 到一台主站设备（同区同地址覆盖，其他区不动）")
+    def api_master_points_yaml_import(master_id: str, req: MasterPointsYamlRequest):
+        if req.area not in AREAS:
+            raise ValueError("area 只能是 coil / discrete / holding / input。")
+        # 先严格解析校验，非法直接报错、不写配置
+        entries = parse_master_points_yaml(req.yaml, default_area=req.area)
+        with manager.lock:
+            current = json.loads(json.dumps(manager.config))
+            master = next((m for m in current["masters"] if m["id"] == master_id), None)
+            if master is None:
+                raise ValueError("要导入点位的主站设备不存在了，刷新页面再试")
+            added, overwritten = 0, 0
+            area_counts = {}
+            for entry in entries:
+                area_counts[entry["area"]] = area_counts.get(entry["area"], 0) + 1
+                existing = next((w for w in master["watch"]
+                                 if w["area"] == entry["area"]
+                                 and w["address"] == entry["address"]), None)
+                if existing is not None:
+                    existing.update(entry)  # 保留原 id，只覆盖设置
+                    overwritten += 1
+                else:
+                    master["watch"].append(dict(
+                        entry, id="watch-" + "".join(
+                            random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
+                            for _ in range(8))))
+                    added += 1
+            cfg, warnings = manager.apply_config(current, quiet=True)
+            summary = "、".join("%s %d 个" % (AREA_LABEL[a], area_counts[a])
+                                 for a in AREAS if a in area_counts) or "0 个"
+            log("config", "已导入点位 YAML 到主站「%s」：%s（新增 %d、覆盖 %d，其他区不动）"
+                % (master["name"], summary, added, overwritten),
+                master_id=master["id"], port=master["port"])
+            return {"ok": True, "config": cfg, "warnings": warnings,
+                    "imported": len(entries), "added": added,
+                    "overwritten": overwritten, "areaCounts": area_counts,
+                    "summary": summary}
 
     @app.get("/api/logs", summary="增量拉取日志（带 slaveId/masterId 和时间戳）")
     def api_logs(since: int = 0):
