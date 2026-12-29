@@ -3,7 +3,7 @@
 一个本地运行的 Modbus 调试工具：既当从站模拟器，又当主站调试客户端。
 网页和接口全部由 **FastAPI** 提供（接口文档在 `/docs`），配置用 **YAML** 保存。
 
-当前版本：2026-12-27-export-hierarchy1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
+当前版本：2026-12-29-selftest1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
 
 ## 安装与运行
 
@@ -26,6 +26,14 @@ python3 run.py --no-web   # 不开网页，只跑从站（不需要 FastAPI）
 
 没装 FastAPI/uvicorn 时程序会打印安装命令并退出。
 可选装 `pyyaml` 用完整 YAML 解析；不装也能用程序内置的 YAML 子集解析器。
+
+## 一键自检
+
+```bash
+python3 selftest.py
+```
+
+用隔离的临时配置和临时端口启动程序，逐项验证三层导入导出（全部设备 / 本设备 / 本区点位）、本区点位换区、新增点位重启保留、广播帧不匹配丢弃不断开，并汇总每项通过还是失败（全部通过退出码 0）。自检不读写根目录现有的 `modbus_config.yaml`，也不连接真实网关。真实网关、真手机布局、按钮文案等人工确认项见 [MANUAL-CHECKLIST.md](MANUAL-CHECKLIST.md)。
 
 ## 目录结构
 
