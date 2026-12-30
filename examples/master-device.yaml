@@ -1,5 +1,6 @@
-# 主站设备示例：在网页「添加设备」里选主站，粘贴或导入这个文件。
+# 单设备示例（包含点位）：在网页「添加设备」里选主站，导入单设备这个文件。
 # 主站不填 Unit ID，站号在点位上（界面显示 1!40011）。
+export_kind: device  # backup=备份 / device=单设备（包含点位）/ points=点位
 device:
   type: master
   name: 示例主站
@@ -8,8 +9,8 @@ device:
   default_unit_id: 1   # 新增点位时的默认站号
   protocol: tcp        # tcp=标准 Modbus TCP，rtu=TCP 转 RTU
   timeout_sec: 3
-  poll_interval_s: 0  # 轮询间隔秒（可小数），0=只轮询一次（>0 为每条命令发完、收到响应后等待的时间）
-  auto_connect: false  # 是否自动连接：true 时程序启动就连接并开始轮询
+  poll_interval_ms: 0  # 指令发送间隔 ms，默认 0=只轮询一次（>0 发送完一条指令等待该时间才发送下一条）
+  auto_connect: false  # 是否自动连接：true 时启动系统就自动连接设备，并且开始按配置轮询
   watch:               # 默认点位为空，只有写了的才有
-    - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_s: 0, decimals: 1, unit: 个}
-    - {area: discrete, address: "1!10001", name: 上限位开关, poll_interval_s: 0.5}  # 也可写 Unit!参考地址
+    - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_ms: 0, decimals: 1, unit: 个}
+    - {area: discrete, address: "1!10001", name: 上限位开关, poll_interval_ms: 500}  # 也可写 Unit!参考地址

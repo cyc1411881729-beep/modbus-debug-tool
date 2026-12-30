@@ -958,10 +958,10 @@ def master_connection(raw_conn, action):
 # ------------------------------------------------------------- 自动连接轮询
 # 主站设备开了 autoConnect（是否自动连接）：程序启动（或保存开启）后
 # 后端自动连接该设备并开始轮询，不用打开网页点「开始轮询」。
-# 轮询间隔语义与网页一致：点位间隔 >0 用点位的，否则用设备间隔；
-# 都为 0 只轮询一次（启动后读一遍就停，连接保持）。
-# 间隔是命令间隔：一条命令发完、收到响应（或超时）后等待该时间
-# 再发下一条，不是固定周期起点。连接失败记日志、不阻塞启动，
+# 指令发送间隔语义与网页一致（单位 ms）：点位间隔 >0 用点位的，
+# 否则用设备间隔；都为 0 只轮询一次（启动后读一遍就停，连接保持）。
+# 发送完一条指令、收到响应（或超时）后等待该时间才发送下一条，
+# 不是固定周期起点。连接失败记日志、不阻塞启动，
 # 后续轮询按长连接退避自动重连。
 
 _auto_pollers = {}  # master_id -> {fingerprint, stop, thread, state, lastError}
@@ -971,22 +971,22 @@ _auto_poll_lock = threading.Lock()
 def _auto_fingerprint(master):
     watch = tuple(sorted(
         (w.get("id", ""), w.get("area"), w.get("unitId", 1),
-         w.get("address"), w.get("pollIntervalSec", 0))
+         w.get("address"), w.get("pollIntervalMs", 0))
         for w in master.get("watch", [])))
     return (master.get("host"), master.get("port"), master.get("protocol"),
-            master.get("timeoutSec"), master.get("pollIntervalSec", 0), watch)
+            master.get("timeoutSec"), master.get("pollIntervalMs", 0), watch)
 
 
-def _effective_interval(master, w):
-    if w and w.get("pollIntervalSec"):
-        return float(w["pollIntervalSec"])
-    return float(master.get("pollIntervalSec") or 0)
+def _effective_interval_ms(master, w):
+    if w and w.get("pollIntervalMs"):
+        return float(w["pollIntervalMs"])
+    return float(master.get("pollIntervalMs") or 0)
 
 
 def _poll_groups(master):
     groups, once = {}, []
     for w in master.get("watch", []):
-        interval = _effective_interval(master, w)
+        interval = _effective_interval_ms(master, w)
         if not interval:
             once.append(w)
         else:
@@ -994,18 +994,18 @@ def _poll_groups(master):
     return groups, once
 
 
-def _read_group(master, points, interval_sec):
-    """一组点位按区分开顺序读（命令之间等 interval_sec 秒）。返回是否有错。"""
+def _read_group(master, points, interval_ms):
+    """一组点位按区分开顺序读（指令之间等 interval_ms 毫秒）。返回是否有错。"""
     by_area = {}
     for w in points:
         by_area.setdefault(w["area"], []).append(w)
     had_error = False
     areas = sorted(by_area, key=lambda a: AREAS.index(a))
     for idx, area in enumerate(areas):
-        if idx and interval_sec:
-            time.sleep(interval_sec)
+        if idx and interval_ms:
+            time.sleep(interval_ms / 1000.0)
         result = master_read_points(
-            master, area, poll=True, interval_sec=interval_sec,
+            master, area, poll=True, interval_sec=interval_ms / 1000.0,
             points=[{"unitId": w.get("unitId", 1), "address": w["address"]}
                     for w in by_area[area]])
         if result.get("error"):
@@ -1051,8 +1051,8 @@ def _auto_poll_loop(master, entry):
             if now >= due[interval]:
                 had_error = _read_group(master, groups[interval], interval)
                 entry["state"] = "reconnecting" if had_error else "polling"
-                # 命令间隔：这组命令全部发完/收到响应后，等 interval 再发
-                due[interval] = time.monotonic() + interval
+                # 指令发送间隔：这组指令全部发完/收到响应后，等 interval ms 再发
+                due[interval] = time.monotonic() + interval / 1000.0
             if next_due is None or due[interval] < next_due:
                 next_due = due[interval]
         wait = 0.2 if next_due is None else max(

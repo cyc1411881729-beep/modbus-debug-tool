@@ -14,27 +14,66 @@ def _pick(obj, *keys):
     return None
 
 
-def _poll_sec_from_yaml(obj):
-    """YAML 轮询间隔 -> 秒。新字段 poll_interval_s（可小数）优先；
-    旧字段 poll_interval_ms 毫秒自动除以 1000 迁移（1000->1、500->0.5）。"""
-    sec = _pick(obj, "poll_interval_s", "pollIntervalSec", "interval_s", "轮询间隔秒")
-    if sec is not None:
-        return sec
-    ms = _pick(obj, "poll_interval_ms", "pollIntervalMs", "interval_ms")
+def _poll_ms_from_yaml(obj):
+    """YAML 指令发送间隔 -> ms。新字段 poll_interval_ms 优先；
+    上一版 poll_interval_s 秒自动乘 1000 迁移（1->1000、0.1->100）。"""
+    ms = _pick(obj, "poll_interval_ms", "pollIntervalMs", "interval_ms",
+               "指令发送间隔")
     if ms is not None:
+        return ms
+    sec = _pick(obj, "poll_interval_s", "pollIntervalSec", "interval_s",
+                "轮询间隔秒")
+    if sec is not None:
         try:
-            return float(ms) / 1000.0
+            return float(sec) * 1000.0
         except (TypeError, ValueError):
-            return ms  # 交给严格校验报错
+            return sec  # 交给严格校验报错
     return 0
 
 
-def _strict_poll_sec(value, label):
+def _strict_poll_ms(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)) \
-            or not (0 <= value <= 3600):
-        raise ValueError("%s 要在 0~3600 秒（0=只轮询一次，可填 0.1/1/10），写的是 %s。"
+            or not (0 <= value <= 3600000):
+        raise ValueError("%s 要在 0~3600000 ms（默认 0=只轮询一次；>0 发送完"
+                         "一条指令等待该时间才发送下一条），写的是 %s。"
                          % (label, value))
-    return float(value)
+    return int(round(value))
+
+
+# 三种导出文件靠顶层 export_kind 区分，导入选错类型明确报错：
+# backup=备份（全部设备，顶部「恢复」导入）、device=单设备（包含点位，
+# 添加/编辑设备里导入）、points=点位（点位区「导入点位」）。
+_KIND_LABEL = {"backup": "备份文件（全部设备）",
+               "device": "单设备文件（包含点位）",
+               "points": "点位文件"}
+_KIND_ENTRY = {"backup": "网页顶部「恢复」",
+               "device": "「添加设备 / 编辑设备」里的导入单设备",
+               "points": "点位区的「导入点位」"}
+
+
+def _doc_export_kind(doc):
+    """识别导出文件类型：先看 export_kind 标记，老文件按结构推断。"""
+    if not isinstance(doc, dict):
+        return None
+    kind = doc.get("export_kind") or doc.get("exportKind")
+    if kind in _KIND_LABEL:
+        return kind
+    if isinstance(doc.get("device"), dict):
+        return "device"
+    if isinstance(doc.get("slaves"), list) or isinstance(doc.get("masters"), list):
+        return "backup"
+    if isinstance(doc.get("points"), list) and _pick(doc, "area", "区") is not None:
+        return "points"
+    return None
+
+
+def _reject_wrong_kind(doc, expected):
+    kind = _doc_export_kind(doc)
+    if kind is not None and kind != expected:
+        raise ValueError(
+            "选错文件类型：这是%s，不能在这里导入。请用%s导入；"
+            "这里要的是%s。" % (_KIND_LABEL[kind], _KIND_ENTRY[kind],
+                                _KIND_LABEL[expected]))
 
 
 # 参考地址基准：线圈 00001、离散输入 10001、输入寄存器 30001、保持寄存器 40001
@@ -132,13 +171,13 @@ def master_to_yaml(m):
         "default_unit_id": m.get("defaultUnitId", 1),
         "protocol": m["protocol"],
         "timeout_sec": timeout,
-        "poll_interval_s": m.get("pollIntervalSec", 0),
+        "poll_interval_ms": m.get("pollIntervalMs", 0),
         "auto_connect": bool(m.get("autoConnect", False)),
         "scan": {a: {"start": m["scan"][a]["start"], "count": m["scan"][a]["count"]}
                  for a in AREAS},
         "watch": [{"area": w["area"], "unit_id": w.get("unitId", 1),
                    "address": w["address"], "name": w.get("name", ""),
-                   "poll_interval_s": w.get("pollIntervalSec", 0),
+                   "poll_interval_ms": w.get("pollIntervalMs", 0),
                    "decimals": w.get("decimals", 0),
                    "unit": w.get("unit", "")}
                   for w in m.get("watch", [])],
@@ -148,6 +187,7 @@ def master_to_yaml(m):
 def config_to_yaml(cfg):
     # 导出和持久化一致：只写配置里实际存在的点位。
     doc = {
+        "export_kind": "backup",
         "web_port": cfg["webPort"],
         "slaves": [slave_to_yaml(s, cfg["points"]) for s in cfg["slaves"]],
         "masters": [master_to_yaml(m) for m in cfg["masters"]],
@@ -159,17 +199,18 @@ def config_to_yaml(cfg):
 
 def device_to_yaml(slave, points):
     own = [pt for pt in points if pt["slaveId"] == slave["id"]]
-    header = ("# 设备导出：%s（Unit ID %d，端口 %d），含配置里全部四个区的点位（%s）\n"
-              "# 在「添加设备」里选从站，粘贴或导入这个文件，就能把这台设备加回来；\n"
+    header = ("# 单设备导出（包含点位）：%s（Unit ID %d，端口 %d），含配置里全部四个区的点位（%s）\n"
+              "# 导入单设备：在「添加设备」里选从站，或在已有从站「编辑设备」里导入这个文件；\n"
               "# 导入到已有设备时点位以导入文件为准，文件里没有的点位会被删除。\n"
               % (slave["name"], slave["unitId"], slave["port"],
                  _area_counts_text(own)))
-    return header + yaml_dump({"device": slave_to_yaml(slave, points)})
+    return header + yaml_dump({"export_kind": "device",
+                              "device": slave_to_yaml(slave, points)})
 
 
 def masters_to_yaml(masters):
-    header = ("# 主站调试连接导出（YAML）：含轮询间隔和点位设置（只含配置里有的点位）\n"
-              "# poll_interval_s: 轮询间隔秒（可小数如 0.1/1/10，默认 0=只轮询一次），是每条命令发完、收到响应后等待的时间；旧 poll_interval_ms 导入自动换算；auto_connect: 是否自动连接\n"
+    header = ("# 主站连接导出（YAML）：含指令发送间隔和点位设置（只含配置里有的点位）\n"
+              "# poll_interval_ms: 指令发送间隔 ms（默认 0=只轮询一次；>0 发送完一条指令等待该时间才发送下一条）；上一版 poll_interval_s 秒导入自动换算；auto_connect: 是否自动连接\n"
               "# 点位 unit_id 是站号（界面显示 1!40011），unit 是工程单位\n")
     return header + yaml_dump({"masters": [master_to_yaml(m) for m in masters]})
 
@@ -219,7 +260,7 @@ def _slave_from_yaml(raw):
         "name": s.get("name", "未命名从站"),
         "unitId": _pick(s, "unit_id", "unitId", "unit") or 1,
         "port": s.get("port", 502),
-        "protocol": s.get("protocol", "tcp"),
+        "protocol": s.get("protocol", "both"),
         "rtuCrcCheck": _pick(s, "rtu_crc_check", "rtuCrcCheck", "crc_check") is not False
                        and _pick(s, "rtu_crc_check", "rtuCrcCheck", "crc_check") != "false",
         "autoStart": _pick(s, "auto_start", "autoStart") is not False
@@ -278,7 +319,7 @@ def _master_from_yaml(raw):
                           "unitId": parsed_unit if parsed_unit is not None else default_unit,
                           "address": parsed_addr if parsed_addr is not None else w.get("address", 0),
                           "name": w.get("name", ""),
-                          "pollIntervalSec": _poll_sec_from_yaml(w),
+                          "pollIntervalMs": _poll_ms_from_yaml(w),
                           # 旧配置的 enabled/watch_enabled 兼容读取但忽略：不再有监视开关
                           "decimals": _pick(w, "decimals", "decimal_places", "小数点") or 0,
                           "unit": w.get("unit", "") if isinstance(w.get("unit"), str) else ""})
@@ -291,7 +332,7 @@ def _master_from_yaml(raw):
         "defaultUnitId": default_unit,
         "protocol": m.get("protocol", "tcp"),
         "timeoutSec": _pick(m, "timeout_sec", "timeoutSec") or 3,
-        "pollIntervalSec": _poll_sec_from_yaml(m),
+        "pollIntervalMs": _poll_ms_from_yaml(m),
         "autoConnect": _pick(m, "auto_connect", "autoConnect") is True
                        or _pick(m, "auto_connect", "autoConnect") == "true",
         "scan": scan,
@@ -341,10 +382,11 @@ def parse_slave_yaml(text):
     """Single-device YAML -> (slave, points). Strict range checks."""
     doc = yaml_load(text)
     root = doc if isinstance(doc, dict) else {}
+    _reject_wrong_kind(root, "device")
     slave_raw = _pick(root, "device", "slave")
     if slave_raw is None and isinstance(root.get("slaves"), list):
         if len(root["slaves"]) != 1:
-            raise ValueError("这个 YAML 里有 %d 个从站；添加单个设备请只保留一个，或用顶部「导入」整份配置。"
+            raise ValueError("这个 YAML 里有 %d 个从站；导入单设备请只保留一个，或用顶部「恢复」导入备份。"
                              % len(root["slaves"]))
         slave_raw = root["slaves"][0]
     if slave_raw is None:
@@ -422,7 +464,9 @@ def parse_import_text(text):
                   or re.search(r"^(web_port|slaves|masters|device|slave|ui)\s*:", trimmed, re.M)
                   or "\n  - " in trimmed or "\n- " in trimmed)
     if looks_yaml:
-        return config_from_document(yaml_load(trimmed))
+        doc = yaml_load(trimmed)
+        _reject_wrong_kind(doc, "backup")
+        return config_from_document(doc)
     # CSV: one point per row.
     lines = [l for l in trimmed.splitlines() if l.strip() and not l.strip().startswith("#")]
     if lines and re.search(r"area|slave|unit", lines[0], re.I):
@@ -476,7 +520,7 @@ def parse_import_text(text):
                          "min": _f(8, 0), "max": _f(9, 100)},
         })
     if not slave_map or not points:
-        raise ValueError("没读到有效内容。整份配置请用 YAML（slaves: 列表）；CSV 每行至少要有 area,address,name,value。")
+        raise ValueError("没读到有效内容。恢复请用备份 YAML（slaves: 列表）；CSV 每行至少要有 area,address,name,value。")
     return sanitize_config({"version": 1, "webPort": 8080,
                             "slaves": list(slave_map.values()), "points": points})
 
@@ -488,24 +532,26 @@ def master_device_to_yaml(master):
     点位站号在每条点位的 unit_id 上，设备本身没有 Unit ID。
     """
     own = master.get("watch", [])
-    header = ("# 主站设备导出：%s（%s:%d），含配置里全部四个区的点位（%s）\n"
+    header = ("# 单设备导出（包含点位）：%s（%s:%d），含配置里全部四个区的点位（%s）\n"
               "# 点位 unit_id 是站号（界面显示 1!40011），address 是协议地址（0 起），unit 是工程单位；\n"
-              "# 导入也认 address: \"1!40011\" 这种 Unit!参考地址写法。poll_interval_s 秒为 0 只轮询一次（旧 poll_interval_ms 自动换算）。\n"
-              "# 在「添加设备」里选主站，粘贴或导入这个文件，就能把这台设备加回来；\n"
+              "# 导入也认 address: \"1!40011\" 这种 Unit!参考地址写法。poll_interval_ms 指令发送间隔 ms，0 只轮询一次（上一版 poll_interval_s 秒自动换算）。\n"
+              "# 导入单设备：在「添加设备」里选主站，或在已有主站「编辑设备」里导入这个文件；\n"
               "# 导入到已有设备时点位以导入文件为准，文件里没有的区/点位会被删除。\n"
               % (master["name"], master["host"], master["port"],
                  _area_counts_text(own)))
-    return header + yaml_dump({"device": master_to_yaml(master)})
+    return header + yaml_dump({"export_kind": "device",
+                              "device": master_to_yaml(master)})
 
 
 def parse_master_yaml(text):
     """Single master-device YAML -> master dict. Strict range checks."""
     doc = yaml_load(text)
     root = doc if isinstance(doc, dict) else {}
+    _reject_wrong_kind(root, "device")
     raw = _pick(root, "device", "master")
     if raw is None and isinstance(root.get("masters"), list):
         if len(root["masters"]) != 1:
-            raise ValueError("这个 YAML 里有 %d 个主站；添加单个设备请只保留一个，或用顶部「导入全部设备」导入整份配置。"
+            raise ValueError("这个 YAML 里有 %d 个主站；导入单设备请只保留一个，或用顶部「恢复」导入备份。"
                              % len(root["masters"]))
         raw = root["masters"][0]
     if raw is None:
@@ -525,7 +571,7 @@ def parse_master_yaml(text):
         raise ValueError("default_unit_id（默认站号）要在 0~247。")
     if m.get("protocol", "tcp") not in ("tcp", "rtu"):
         raise ValueError("protocol 只能是 tcp（标准 Modbus TCP）或 rtu（TCP 转 RTU）。")
-    _strict_poll_sec(_poll_sec_from_yaml(m), "poll_interval_s（轮询间隔秒）")
+    _strict_poll_ms(_poll_ms_from_yaml(m), "poll_interval_ms（指令发送间隔 ms）")
     # 点位整文件校验：替换导入前先全部验完，非法不写配置、不静默丢点位
     watch_raw = m.get("watch")
     if watch_raw is not None and not isinstance(watch_raw, list):
@@ -558,8 +604,8 @@ def parse_master_yaml(text):
             raise ValueError("点位重复：Unit %d %s 地址 %d 写了两次。"
                              % (point_unit, AREA_LABEL[area], address))
         seen.add((point_unit, area, address))
-        _strict_poll_sec(_poll_sec_from_yaml(w),
-                         "watch 第 %d 条点位 poll_interval_s" % idx)
+        _strict_poll_ms(_poll_ms_from_yaml(w),
+                        "watch 第 %d 条点位 poll_interval_ms" % idx)
         dec_raw = _pick(w, "decimals", "decimal_places", "小数点")
         if dec_raw is not None:
             _strict_int(dec_raw, "watch 第 %d 条点位 decimals" % idx, 0, 6)
@@ -576,20 +622,21 @@ def master_area_points_to_yaml(master, area):
         raise ValueError("area 只能是 coil / discrete / holding / input。")
     own = [w for w in master.get("watch", []) if w["area"] == area]
     header = (
-        "# 主站本区点位导出：设备「%s」（%s:%d），%s区（area: %s），共 %d 个点位\n"
+        "# 点位导出：主站设备「%s」（%s:%d），%s区（area: %s），共 %d 个点位\n"
         "# 只含这个区配置里有的点位，不含设备连接参数和其他区的点位。\n"
-        "# 导入：在主站调试点「导入点位 YAML」，导入到当前主站设备；这个区的点位\n"
+        "# 导入点位：在主站调试点「导入点位」，导入到当前主站设备；这个区的点位\n"
         "# 以导入文件为准（先删现有本区点位再导入），其他区点位不动。\n"
         "# unit_id 站号（界面显示 1!40011，也可写 address: \"1!40011\"）；address 协议地址（0 起）；\n"
-        "# poll_interval_s 轮询间隔秒（可小数，点位 0 按设备间隔，都为 0 只轮询一次；旧 poll_interval_ms 导入自动换算）；decimals 小数点；unit 工程单位\n"
+        "# poll_interval_ms 指令发送间隔 ms（点位 0 按设备间隔，都为 0 只轮询一次；上一版 poll_interval_s 秒导入自动换算）；decimals 小数点；unit 工程单位\n"
         % (master["name"], master["host"], master["port"],
            AREA_LABEL[area], area, len(own)))
     doc = {
+        "export_kind": "points",
         "device_name": master["name"],
         "area": area,
         "points": [{"unit_id": w.get("unitId", 1), "address": w["address"],
                     "name": w.get("name", ""),
-                    "poll_interval_s": w.get("pollIntervalSec", 0),
+                    "poll_interval_ms": w.get("pollIntervalMs", 0),
                     "decimals": w.get("decimals", 0),
                     "unit": w.get("unit", "")} for w in own],
     }
@@ -625,14 +672,15 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
     区集合含顶层 area（即使 points 为空），导入替换时据此清空该区；
     每条点位自带的 area 也计入。内部 watch 字段，无 id。
 
-    容忍别名：points/watch、address/addr、poll_interval_s（旧
-    poll_interval_ms 自动换算成秒）、decimals/decimal_places、中文区名等。每条点位可自带 area，
+    容忍别名：points/watch、address/addr、poll_interval_ms（上一版
+    poll_interval_s 秒自动换算成 ms）、decimals/decimal_places、中文区名等。每条点位可自带 area，
     没写用顶层 area，再没写用 default_area（当前选中区）。
     校验失败抛 ValueError，调用方不得写配置。
     """
     if default_area is not None and default_area not in AREAS:
         raise ValueError("area 只能是 coil / discrete / holding / input。")
     doc = yaml_load(text)
+    _reject_wrong_kind(doc, "points")
     items = None
     doc_area = None
     if isinstance(doc, list):
@@ -654,7 +702,7 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
             items = [doc]
     if items is None:
         raise ValueError("没找到点位列表。YAML 应该像导出的那样有 points: 列表，"
-                         "每条写 unit_id / address / name / poll_interval_s / decimals / unit。")
+                         "每条写 unit_id / address / name / poll_interval_ms / decimals / unit。")
     top_area = _area_from_raw(doc_area, default_area)
     entries = []
     areas = {top_area} if top_area else set()
@@ -685,8 +733,8 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
             raise ValueError("点位重复：Unit %d %s 地址 %d 写了两次。"
                              % (point_unit, AREA_LABEL[area], address))
         seen.add(key)
-        poll = _strict_poll_sec(_poll_sec_from_yaml(raw),
-                                "第 %d 条点位 poll_interval_s" % idx)
+        poll = _strict_poll_ms(_poll_ms_from_yaml(raw),
+                               "第 %d 条点位 poll_interval_ms" % idx)
         dec_raw = _pick(raw, "decimals", "decimal_places", "decimal", "小数点")
         decimals = 0 if dec_raw is None else _strict_int(
             dec_raw, "第 %d 条点位 decimals" % idx, 0, 6)
@@ -699,7 +747,7 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
             decimals, unit = 0, ""
         areas.add(area)
         entries.append({"area": area, "unitId": point_unit, "address": address,
-                        "name": name, "pollIntervalSec": poll,
+                        "name": name, "pollIntervalMs": poll,
                         "decimals": decimals, "unit": unit})
     return entries, areas
 
@@ -712,21 +760,21 @@ def slave_area_points_to_yaml(slave, points, area):
                   if p["slaveId"] == slave["id"] and p["area"] == area],
                  key=lambda p: p["address"])
     header = (
-        "# 从站本区点位导出：设备「%s」（Unit ID %d，端口 %d），%s区（area: %s），共 %d 个点位\n"
+        "# 点位导出：从站设备「%s」（Unit ID %d，端口 %d），%s区（area: %s），共 %d 个点位\n"
         "# 只含这个区配置里有的点位，不含设备参数和其他区的点位。\n"
-        "# 导入：在从站点位区点「导入点位 YAML」，导入到当前从站；这个区的点位\n"
+        "# 导入点位：在从站点位区点「导入点位」，导入到当前从站；这个区的点位\n"
         "# 以导入文件为准（先删现有本区点位再导入），其他区点位不动。\n"
         "# value 初始值；writable 主站可写（false=只读）；decimals 小数点；unit 工程单位；\n"
         "# behavior: static 固定 / toggle 翻转 / increment 自增 / decrement 自减 /\n"
         "#   random 随机 / sine 正弦，非固定写 {kind, interval_sec, step, min, max}\n"
         % (slave["name"], slave["unitId"], slave["port"],
            AREA_LABEL[area], area, len(own)))
-    doc = {"device_name": slave["name"], "area": area,
+    doc = {"export_kind": "points", "device_name": slave["name"], "area": area,
            "points": [point_to_yaml(p) for p in own]}
     return header + yaml_dump(doc)
 
 
-def parse_slave_points_yaml_full(text, default_area=None):
+def parse_slave_points_yaml_full(text, default_area=None, allow_device=False):
     """从站本区点位 YAML -> (点位列表, 文件涉及的区集合)。
 
     语义与主站本区导入一致：区集合含顶层 area（points 为空也可清空该区），
@@ -738,6 +786,8 @@ def parse_slave_points_yaml_full(text, default_area=None):
     if default_area is not None and default_area not in AREAS:
         raise ValueError("area 只能是 coil / discrete / holding / input。")
     doc = yaml_load(text)
+    if not allow_device:
+        _reject_wrong_kind(doc, "points")
     items = None
     doc_area = None
     if isinstance(doc, list):
@@ -834,7 +884,8 @@ def parse_slave_template_points(text):
     模板两种写法都认：整台从站设备 YAML（device: 下带 points，
     设备名/Unit/端口以新建表单为准，只取点位），或只有 points: 列表。
     """
-    entries, _areas = parse_slave_points_yaml_full(text, default_area=None)
+    entries, _areas = parse_slave_points_yaml_full(text, default_area=None,
+                                                   allow_device=True)
     if not entries:
         raise ValueError("模板里没有点位（points 为空）。")
     return entries

@@ -5,16 +5,19 @@
 
 用隔离的临时配置和临时端口启动程序，逐项验证：
 - 默认点位为空：导出只含配置里实际存在的点位（不按扫描/数量范围生成）
-- 三层导入导出与替换语义（导入以文件为准删旧点位、本区不影响其他区）
+- 三种导入导出与替换语义（备份/恢复、单设备（包含点位）、点位；
+  文件名与 export_kind 区分，选错类型报错；导入以文件为准删旧点位）
 - Unit 在点位上：旧配置设备 unit_id 迁移到点位、1!10001 写法解析、
   同一连接两个 Unit 的点位分组读通
-- 轮询间隔 ms、0=只轮询一次（前端文案与配置字段；实际只读一次在页面验）
+- 指令发送间隔 ms、默认 0=只轮询一次；上一版秒字段迁移成 ms
+- 从站全部删除（删到零、重启不回来）、点位清空（导入空 points）
+- 添加从站默认 Modbus RTU 和 TCP 双协议
 - 从站 RTU CRC 校验开关（关：CRC 不对也应答；开：丢弃不回包）
 - 日志分类齐全（连接/报文/写入/异常/系统/配置都有 types 字段）
 - 扫描点位落盘：扫描新增点位进配置文件、重复扫描不重复/不覆盖已设
   属性、导出含扫描点位、重启后仍在（刷新不重置）
 - 从站本区点位导入/导出替换、点位模板（默认模板+自加模板）套用
-- 轮询间隔=命令间隔（一条命令后等待再发下一条）、自动连接启动轮询
+- 指令发送间隔（发送完一条指令等待再发送下一条）、自动连接启动轮询
 - 运行数据统计（在线/上线时间/收发字节帧数/最近收发）
 - 广播帧不匹配丢弃不断开、重启保留
 绝不读写项目根目录现有的 modbus_config.yaml（运行前后校验哈希），
@@ -76,6 +79,10 @@ class Client:
 
     def get_json(self, path):
         return json.loads(self.get(path))
+
+    def get_with_headers(self, path):
+        with urllib.request.urlopen(self.base + path, timeout=10) as r:
+            return r.read().decode("utf-8"), {k.lower(): v for k, v in r.headers.items()}
 
     def post_json(self, path, body):
         req = urllib.request.Request(
@@ -236,14 +243,20 @@ def main():
               "defaultUnitId=%s watch=%s" % (master.get("defaultUnitId"),
                                              [(w.get("unitId"), w["area"], w["address"])
                                               for w in master["watch"]]))
-        check("轮询间隔字段秒：设备默认 0（只轮询一次）",
-              master.get("pollIntervalSec") == 0)
+        check("指令发送间隔字段 ms：设备默认 0（只轮询一次）",
+              master.get("pollIntervalMs") == 0)
         app_js = client.get("/static/app.js")
-        check("前端文案：0=只轮询一次（无「不轮询」误导）",
+        index_html = client.get("/")
+        check("前端文案：备份/恢复、单设备、点位、指令发送间隔 ms、自动连接新文案",
               "只轮询一次" in app_js and "不轮询的点位" not in app_js
-              and "每条命令后等待" in app_js and "运行数据" in app_js
-              and "是否自动连接" in app_js and "点位模板" in app_js
-              and "poll-interval" not in app_js and "轮询间隔 s 秒" in app_js)
+              and "发送完一条指令" in app_js and "运行数据" in app_js
+              and "是否自动连接（开启后启动系统就自动连接设备，并且开始按配置轮询）" in app_js
+              and "点位模板" in app_js and "指令发送间隔 ms（默认 0" in app_js
+              and "导出单设备（包含点位）" in app_js
+              and "清空本区点位" in index_html
+              and "⬇ 备份" in index_html and "⬆ 恢复" in index_html
+              and "导出点位" in index_html and "导入点位" in index_html
+              and "轮询间隔 s 秒" not in app_js)
 
         # 全部设备层：导出只含配置点位（主站 3 + 从站 1），不按范围生成
         exported_all = client.get("/api/config.yaml")
@@ -258,6 +271,12 @@ def main():
                   exported_all.count("- {area: discrete"),
                   exported_all.count("- {area: holding"),
                   exported_all.count("- {area: input")))
+        check("备份文件带 export_kind: backup 标记",
+              "export_kind: backup" in exported_all)
+        _t, backup_headers = client.get_with_headers("/api/config.yaml")
+        check("备份导出文件名 modbus-backup-时间.yaml",
+              "modbus-backup-" in backup_headers.get("content-disposition", ""),
+              backup_headers.get("content-disposition", ""))
         resp = client.post_json("/api/import", {"text": exported_all})
         check("全部设备层：导入导出的整份配置（点位不增不减）",
               resp.get("ok") and len(resp["config"]["masters"][0]["watch"]) == 3
@@ -273,6 +292,12 @@ def main():
               and master_yaml.count("- {area: holding") == 1
               and master_yaml.count("- {area: input") == 1
               and "unit_id: 1" in master_yaml and "保持点位甲" in master_yaml)
+        _t, device_headers = client.get_with_headers(
+            "/api/devices/master/%s.yaml" % master_id)
+        check("单设备文件带 export_kind: device、文件名 modbus-device-设备名-时间.yaml",
+              "export_kind: device" in master_yaml
+              and "modbus-device-" in device_headers.get("content-disposition", ""),
+              device_headers.get("content-disposition", ""))
         slave_yaml = client.get("/api/devices/slave/%s.yaml" % slave_id)
         check("本设备层：从站 YAML 只含已定义点位（counts 范围不生成）",
               slave_yaml.count("- {area: holding") == 1
@@ -311,6 +336,14 @@ def main():
               holding_yaml.count("- {unit_id:") == 2
               and "保持点位甲" in holding_yaml and "线圈点位乙" not in holding_yaml,
               "holding 点位数=%d" % holding_yaml.count("- {unit_id:"))
+        _t, points_headers = client.get_with_headers(
+            "/api/masters/%s/points.yaml?area=holding" % master_id)
+        check("点位文件带 export_kind: points、文件名 modbus-points-设备名-区名-时间.yaml",
+              "export_kind: points" in holding_yaml
+              and "modbus-points-" in points_headers.get("content-disposition", "")
+              and "%E4%BF%9D%E6%8C%81%E5%AF%84%E5%AD%98%E5%99%A8"
+              in points_headers.get("content-disposition", ""),
+              points_headers.get("content-disposition", ""))
         coil_yaml = client.get("/api/masters/%s/points.yaml?area=coil" % master_id)
         check("本区点位换区：coil 导出只含本区点位",
               coil_yaml.count("- {unit_id:") == 1 and "线圈点位乙" in coil_yaml)
@@ -564,16 +597,16 @@ def main():
         finally:
             custom_tpl.unlink(missing_ok=True)
 
-        # 命令间隔秒：两段命令之间等待 intervalSec=0.4（地址 10 与 50 分段）
+        # 指令发送间隔 ms：两段指令之间等待 intervalMs=400（地址 10 与 50 分段）
         master = master_of(client, master_id)
         t0 = time.monotonic()
         r = client.post_json("/api/master/read-points",
                              {"conn": master, "area": "holding",
                               "points": [{"unitId": 1, "address": 10},
                                          {"unitId": 1, "address": 50}],
-                              "poll": True, "intervalSec": 0.4})
+                              "poll": True, "intervalMs": 400})
         elapsed = time.monotonic() - t0
-        check("命令间隔等待：两条命令间隔>=设定值（0.4s）",
+        check("指令发送间隔等待：两条指令间隔>=设定值（400ms）",
               elapsed >= 0.38 and len(r.get("segments", [])) == 2,
               "elapsed=%.2fs segments=%s" % (elapsed, r.get("segments")))
 
@@ -641,7 +674,7 @@ def main():
         state = client.get_json("/api/state")
         cfg = state["config"]
         cfg["masters"][0]["autoConnect"] = True
-        cfg["masters"][0]["pollIntervalSec"] = 0
+        cfg["masters"][0]["pollIntervalMs"] = 0
         client.post_json("/api/config", {"config": cfg, "quiet": True})
         auto_ok = False
         for _ in range(25):
@@ -660,28 +693,135 @@ def main():
         exported = client.get("/api/devices/master/%s.yaml" % master_id)
         check("自动连接字段进 YAML 导出（auto_connect: true）",
               "auto_connect: true" in exported)
-        # 旧毫秒迁移：poll_interval_ms 1000->1s、点位 500->0.5s，小数秒保留
+        # 上一版秒迁移：poll_interval_s 1->1000ms、点位 0.5->500ms，ms 原样
         client.post_json("/api/device-yaml",
                          {"type": "master", "existing_id": master_id,
                           "yaml": "device:\n  type: master\n  name: 迁移测试\n"
                                   "  host: 127.0.0.1\n  port: %d\n  protocol: tcp\n"
-                                  "  poll_interval_ms: 1000\n  watch:\n"
+                                  "  poll_interval_s: 1\n  watch:\n"
                                   "    - {area: holding, unit_id: 1, address: 10, "
-                                  "name: 迁移点位, poll_interval_ms: 500}\n"
+                                  "name: 迁移点位, poll_interval_s: 0.5}\n"
                                   "    - {area: coil, unit_id: 1, address: 1, "
-                                  "name: 小数点位, poll_interval_s: 0.1}\n" % slave_port})
+                                  "name: 毫秒点位, poll_interval_ms: 100}\n" % slave_port})
         mm = master_of(client, master_id)
-        check("旧 poll_interval_ms 自动迁移成秒（1000->1、500->0.5，0.1 保留）",
-              mm.get("pollIntervalSec") == 1 and
-              any(w["area"] == "holding" and w.get("pollIntervalSec") == 0.5
+        check("上一版 poll_interval_s 自动迁移成 ms（1->1000、0.5->500，100ms 保留）",
+              mm.get("pollIntervalMs") == 1000 and
+              any(w["area"] == "holding" and w.get("pollIntervalMs") == 500
                   for w in mm["watch"]) and
-              any(w["area"] == "coil" and w.get("pollIntervalSec") == 0.1
+              any(w["area"] == "coil" and w.get("pollIntervalMs") == 100
                   for w in mm["watch"]),
-              "device=%s watch=%s" % (mm.get("pollIntervalSec"),
-                  [(w["area"], w.get("pollIntervalSec")) for w in mm["watch"]]))
+              "device=%s watch=%s" % (mm.get("pollIntervalMs"),
+                  [(w["area"], w.get("pollIntervalMs")) for w in mm["watch"]]))
         exported2 = client.get("/api/devices/master/%s.yaml" % master_id)
-        check("导出只写 poll_interval_s 不写旧毫秒字段",
-              "poll_interval_s: 1" in exported2 and "poll_interval_ms:" not in exported2)
+        check("导出只写 poll_interval_ms 不写上一版秒字段",
+              "poll_interval_ms: 1000" in exported2
+              and "poll_interval_s:" not in exported2)
+
+        # 三种文件选错类型明确报错、配置不变
+        backup_text = client.get("/api/config.yaml")
+        points_text = client.get("/api/masters/%s/points.yaml?area=holding"
+                                 % master_id)
+        device_text = client.get("/api/devices/master/%s.yaml" % master_id)
+        before_cfg = json.dumps(client.get_json("/api/state")["config"],
+                                sort_keys=True)
+        wrong = 0
+        for path, body in [
+                ("/api/masters/%s/points-yaml" % master_id,
+                 {"area": "holding", "yaml": backup_text}),
+                ("/api/masters/%s/points-yaml" % master_id,
+                 {"area": "holding", "yaml": device_text}),
+                ("/api/import", {"text": points_text}),
+                ("/api/import", {"text": device_text}),
+                ("/api/device-yaml",
+                 {"type": "master", "existing_id": master_id,
+                  "yaml": backup_text}),
+                ("/api/device-yaml",
+                 {"type": "master", "existing_id": master_id,
+                  "yaml": points_text})]:
+            try:
+                client.post_json(path, body)
+            except urllib.error.HTTPError as e:
+                if "选错文件类型" in e.read().decode("utf-8", "ignore"):
+                    wrong += 1
+        check("选错文件类型报错（备份/单设备/点位互导 6 种）且配置不变",
+              wrong == 6 and json.dumps(
+                  client.get_json("/api/state")["config"],
+                  sort_keys=True) == before_cfg,
+              "wrong=%d" % wrong)
+
+        # 单设备导入为新设备（不存在时新建），再删掉
+        resp = client.post_json("/api/device-yaml", {
+            "type": "master",
+            "yaml": device_text.replace("name: 迁移测试", "name: 新导入主站")})
+        state = client.get_json("/api/state")
+        check("导入单设备：设备不存在时新建（含点位）",
+              resp.get("ok") is True
+              and any(m["name"] == "新导入主站" and len(m["watch"]) == 2
+                      for m in state["config"]["masters"]))
+        cfg = state["config"]
+        cfg["masters"] = [m for m in cfg["masters"]
+                          if m["name"] != "新导入主站"]
+        client.post_json("/api/config", {"config": cfg, "quiet": True})
+
+        # 从站点位导入空 points 清空本区、其他区不动
+        state = client.get_json("/api/state")
+        first_slave = state["config"]["slaves"][0]
+        client.post_json("/api/slaves/%s/points-yaml" % first_slave["id"],
+                         {"area": "coil",
+                          "yaml": "area: coil\npoints:\n"
+                                  "  - {address: 0, name: 待清空线圈, value: 1}\n"})
+        resp = client.post_json("/api/slaves/%s/points-yaml" % first_slave["id"],
+                                {"area": "coil",
+                                 "yaml": "export_kind: points\narea: coil\npoints: []\n"})
+        state = client.get_json("/api/state")
+        own = [pt for pt in state["config"]["points"]
+               if pt["slaveId"] == first_slave["id"]]
+        check("从站导入空 points 清空本区点位、其他区不动",
+              resp.get("imported") == 0
+              and not any(pt["area"] == "coil" for pt in own)
+              and any(pt["area"] == "holding" for pt in own),
+              "own=%s" % [(pt["area"], pt["name"]) for pt in own])
+
+        # 添加从站默认双协议：YAML 模板与不写 protocol 的导入
+        tpl = client.get_json("/api/device-template?type=slave")["yaml"]
+        check("添加从站 YAML 模板默认 protocol: both（RTU+TCP 双协议）",
+              "protocol: both" in tpl)
+        resp = client.post_json("/api/device-yaml", {
+            "type": "slave",
+            "yaml": "device:\n  type: slave\n  name: 默认协议从站\n"
+                    "  unit_id: 9\n  port: %d\n  points: []\n" % slave_port})
+        state = client.get_json("/api/state")
+        check("导入单设备从站没写 protocol 时默认双协议",
+              any(x["name"] == "默认协议从站" and x["protocol"] == "both"
+                  for x in state["config"]["slaves"]))
+
+        # 从站全部删除：删到零、落盘、重启不回来、之后能再添加
+        cfg = state["config"]
+        cfg["slaves"] = []
+        cfg["points"] = []
+        resp = client.post_json("/api/config", {"config": cfg, "quiet": True})
+        state = client.get_json("/api/state")
+        check("从站全部删除：零从站保存成功",
+              resp.get("ok") is True and state["config"]["slaves"] == []
+              and state["config"]["points"] == [])
+        stop_program(proc)
+        proc, client = start_program(web_port, config_path, log_path)
+        state = client.get_json("/api/state")
+        check("从站全部删除：重启后仍为零（不回来）",
+              state["config"]["slaves"] == []
+              and state["config"]["points"] == [])
+        resp = client.post_json("/api/slaves/from-template", {
+            "slave": {"name": "删后新从站", "unitId": 1, "port": slave_port,
+                      "protocol": "both", "rtuCrcCheck": True,
+                      "autoStart": True, "coilCount": 0, "discreteCount": 0,
+                      "holdingCount": 0, "inputCount": 0},
+            "template": ""})
+        state = client.get_json("/api/state")
+        check("从站全部删除后能再添加（双协议、空点位）",
+              resp.get("ok") is True
+              and len(state["config"]["slaves"]) == 1
+              and state["config"]["slaves"][0]["protocol"] == "both"
+              and state["config"]["points"] == [])
     except Exception as e:
         check("自检执行", False, "%s: %s" % (type(e).__name__, e))
     finally:

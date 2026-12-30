@@ -1,10 +1,11 @@
-# 从站设备示例：在网页「添加设备」里选从站，粘贴或导入这个文件。
+# 单设备示例（包含点位）：在网页「添加设备」里选从站，导入单设备这个文件。
+export_kind: device  # backup=备份 / device=单设备（包含点位）/ points=点位
 device:
   type: slave
   name: 示例从站
   unit_id: 3
   port: 1502
-  protocol: tcp        # tcp=标准 Modbus TCP，rtu=TCP 转 RTU，both=同时支持两种
+  protocol: both       # both=Modbus RTU 和 TCP 双协议（添加从站默认），tcp=标准 Modbus TCP，rtu=TCP 转 RTU
   rtu_crc_check: true  # RTU 是否校验 CRC，false 时 CRC 不对也应答
   auto_start: true     # 是否自动启动监听，false 时不监听端口
   counts: {coil: 0, discrete: 0, holding: 0, input: 0}  # 只是地址范围，默认点位为空

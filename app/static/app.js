@@ -236,13 +236,13 @@ function renderSlaveCard() {
       '<div class="flexwrap" style="gap:8px 16px">' +
       '<span style="font-weight:700">主站 · ' + esc(m.name) + "</span>" +
       '<span class="mono" style="font-size:14px">连接 ' + esc(m.host) + ":" + m.port + "</span>" +
-      '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 轮询间隔 " +
-      (m.pollIntervalSec || 0) + "s" + (m.pollIntervalSec ? "（每条命令后等待）" : "（只轮询一次）") +
+      '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 指令发送间隔 " +
+      (m.pollIntervalMs || 0) + "ms" + (m.pollIntervalMs ? "（发送完一条指令等待该时间才发送下一条）" : "（只轮询一次）") +
       " · 自动连接" + (m.autoConnect ? "开" : "关") + " · 站号在点位上（1!10001）</span>" +
       connBadgeHtml(m) +
       '<span style="margin-left:auto" class="flexwrap">' +
       masterConnToggleHtml(m) +
-      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '" title="只导出这台主站设备，含配置里四个区的点位（与当前选中的区无关）">导出本设备 YAML（含点位）</button>' +
+      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '" title="导出单设备（包含点位）：只导出这台主站设备，含配置里四个区的点位（与当前选中的区无关）">导出单设备（包含点位）</button>' +
       '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>' +
       '<div class="area-grid">' + AREAS.map(function (a) {
         var watched = m.watch.filter(function (w) { return w.area === a; }).length;
@@ -254,7 +254,7 @@ function renderSlaveCard() {
     return;
   }
   var slave = curSlave();
-  if (!slave) { $("deviceCard").innerHTML = '<p class="empty">还没有从站。</p>'; return; }
+  if (!slave) { $("deviceCard").innerHTML = '<p class="empty">还没有从站设备。点上方「＋ 添加设备」选从站添加（默认 Modbus RTU 和 TCP 双协议），或点顶部「恢复」导入备份。</p>'; return; }
   var html = '<div class="flexwrap" style="gap:8px 16px">' +
     '<span style="font-weight:700"><span class="led' + (S.running && S.pausedSlaves.indexOf(slave.id) < 0 ? " led-on" : "") + '"></span> ' + esc(slave.name) + "</span>" +
     '<span class="mono" style="font-size:14px">Unit ID ' + slave.unitId + " · TCP 端口 " + slave.port + "</span>" +
@@ -267,7 +267,7 @@ function renderSlaveCard() {
     '<button type="button" class="' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "btn-primary" : "btn") +
     '" data-action="pause-slave">' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "▶ 继续模拟" : "⏸ 暂停模拟") + "</button>" +
     '<button type="button" class="btn" data-action="reset-values">重置数值</button>' +
-    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '" title="只导出这台从站设备，含配置里四个区的点位（与当前选中的区无关）">导出本设备 YAML（含点位）</button>' +
+    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '" title="导出单设备（包含点位）：只导出这台从站设备，含配置里四个区的点位（与当前选中的区无关）">导出单设备（包含点位）</button>' +
     '<button type="button" class="btn" data-action="edit-slave">编辑设备</button></span></div>';
   if (slave.port < 1024) {
     html += '<p class="warn-text">提示：' + slave.port + " 是特权端口，Linux/macOS 上运行可能要 sudo，或者把端口改成 1502 这类高端口（主站那边也要改一致）。</p>";
@@ -470,7 +470,13 @@ function renderPoints() {
   }
   if (isEditingIn($("pointsBody")) || isEditingIn($("batchArea"))) return;
   var slave = curSlave();
-  if (!slave) return;
+  if (!slave) {
+    $("pointsTitle").innerHTML = "点位";
+    $("pointsHint").textContent = "";
+    $("pointsBody").innerHTML = '<p class="empty">还没有从站设备，添加从站后在这里管理点位。</p>';
+    $("batchArea").innerHTML = "";
+    return;
+  }
   var area = S.area;
   var count = areaCount(slave, area);
   $("pointsTitle").innerHTML = AREA[area].label +
@@ -600,9 +606,9 @@ function pollCountdownText(master, w) {
     if (pollOnceDone[w.id]) return "已只轮询一次";
     return S.polling ? "只轮询一次…" : "只轮询一次（间隔 0）";
   }
-  var intervalText = interval + "s";
-  if (!S.polling) return "未开始轮询 · 间隔 " + intervalText + "（每条命令后等待）";
-  if (pollGroupInFlight[interval]) return "轮询中…（命令后等 " + intervalText + "）";
+  var intervalText = interval + "ms";
+  if (!S.polling) return "未开始轮询 · 指令发送间隔 " + intervalText;
+  if (pollGroupInFlight[interval]) return "轮询中…（指令后等 " + intervalText + "）";
   var due = pollDueGroups[interval];
   if (due === undefined) return "即将轮询";
   var diff = due - Date.now();
@@ -743,8 +749,8 @@ function renderMaster() {
   var html = '<div class="flexwrap" style="align-items:center">' +
     '<button type="button" class="' + (S.polling ? "btn" : "btn-primary") + '" aria-pressed="' + S.polling +
     '" data-action="toggle-polling">' + (S.polling ? "⏸ 停止轮询" : "▶ 开始轮询") + "</button>" +
-    '<span class="meta">设备轮询间隔 ' + (master.pollIntervalSec || 0) + "s" +
-    (master.pollIntervalSec ? "（每条命令后等待，点位没设间隔的按这个）"
+    '<span class="meta">设备指令发送间隔 ' + (master.pollIntervalMs || 0) + "ms" +
+    (master.pollIntervalMs ? "（发送完一条指令等待该时间才发送下一条，点位没设间隔的按这个）"
                             : "（只轮询一次，点位自己设了间隔的按点位的）") +
     "，在「编辑设备」里改</span>" +
     connBadgeHtml(master) + "</div>" +
@@ -765,8 +771,8 @@ function renderMaster() {
     '</div><p class="desc">扫描读到的地址会保存为点位写进配置文件，刷新页面/重启程序都还在，导出也包含；' +
     "已有的点位不重复添加、保留原名称/小数/单位/间隔设置。点位默认空：也可点右上角「＋ 新增点位」添加" +
     "（地址可填 1!10001 这种 Unit!参考地址），只有配置里有的点位才显示、轮询和导出。" +
-    "轮询间隔是每条命令发完、收到响应后等待的时间，再发下一条；间隔 0 = 只轮询一次：点「开始轮询」时全部点位读一遍就停；点位自己设了间隔按自己的持续轮询，" +
-    "没设的按设备轮询间隔（秒）。读取时间在状态后面，卡片下方是轮询状态和修改时间。</p>";
+    "指令发送间隔（ms）是发送完一条指令、收到响应后等待的时间，再发送下一条；间隔 0 = 只轮询一次：点「开始轮询」时全部点位读一遍就停；点位自己设了间隔按自己的持续轮询，" +
+    "没设的按设备指令发送间隔。读取时间在状态后面，卡片下方是轮询状态和修改时间。</p>";
   if (res && res.error) html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
   var cards = master.watch.filter(function (w) { return w.area === area; })
     .sort(function (a, b) { return (a.unitId || 1) - (b.unitId || 1) || a.address - b.address; });
@@ -942,8 +948,8 @@ function writeCard(area, unitId, address, value) {
 function effectiveInterval(master, w) {
   // 点位自己设了间隔（>0）按自己的持续轮询；没设（0）按设备间隔；
   // 两者都为 0 = 只轮询一次（开始时读一遍就停），不再是旧版的不轮询。
-  if (w && w.pollIntervalSec) return w.pollIntervalSec;
-  return master.pollIntervalSec || 0;
+  if (w && w.pollIntervalMs) return w.pollIntervalMs;
+  return master.pollIntervalMs || 0;
 }
 function pollGroups(master) {
   // 只轮询配置里有的点位。按实际间隔分组：>0 的持续轮询（同间隔同区
@@ -957,9 +963,9 @@ function pollGroups(master) {
   });
   return {continuous: groups, once: once};
 }
-function readWatchGroup(master, points, intervalSec) {
+function readWatchGroup(master, points, intervalMs) {
   // 一组点位：按区域合并（后端再按 Unit/分段发命令），一区一次请求；
-  // 命令顺序发：一条命令发完、收到响应后等待 intervalSec 秒再发下一条
+  // 指令顺序发：发送完一条指令、收到响应后等待 intervalMs 毫秒再发送下一条
   // （命令间隔，不是固定周期）。后端分段命令之间同样等待。
   var byArea = {};
   points.forEach(function (w) {
@@ -972,14 +978,14 @@ function readWatchGroup(master, points, intervalSec) {
   var chain = Promise.resolve();
   areas.forEach(function (area, areaIdx) {
     chain = chain.then(function () {
-      if (areaIdx && intervalSec) {
-        return new Promise(function (resolve) { setTimeout(resolve, intervalSec * 1000); });
+      if (areaIdx && intervalMs) {
+        return new Promise(function (resolve) { setTimeout(resolve, intervalMs); });
       }
-    }).then(function () { return readWatchArea(master, area, byArea[area], intervalSec); });
+    }).then(function () { return readWatchArea(master, area, byArea[area], intervalMs); });
   });
   return chain;
 }
-function readWatchArea(master, area, pts, intervalSec) {
+function readWatchArea(master, area, pts, intervalMs) {
   var jobs = [area].map(function () {
     var key = "group:" + area + ":" + pts.map(function (w) {
       return (w.unitId || 1) + "!" + w.address;
@@ -989,7 +995,7 @@ function readWatchArea(master, area, pts, intervalSec) {
     return api("/api/master/read-points", {conn: master, area: area,
       points: pts.map(function (w) {
         return {unitId: w.unitId || 1, address: w.address};
-      }), poll: true, intervalSec: intervalSec || 0})
+      }), poll: true, intervalMs: intervalMs || 0})
       .then(function (data) {
         pts.forEach(function (w) {
           var unitId = w.unitId || 1;
@@ -1023,7 +1029,7 @@ function startPollGroup(master, interval, points) {
   pollGroupInFlight[interval] = true;
   readWatchGroup(master, points, interval).then(function () {
     pollGroupInFlight[interval] = false;
-    if (S.polling) pollDueGroups[interval] = Date.now() + interval * 1000;
+    if (S.polling) pollDueGroups[interval] = Date.now() + interval;
   });
 }
 function pollTick() {
@@ -1088,7 +1094,7 @@ function togglePolling() {
     });
   }
   if (!continuousTotal) {
-    setNotice("轮询间隔为 0：全部 " + once.length + " 个点位只轮询一次，读完自动停止。");
+    setNotice("指令发送间隔为 0：全部 " + once.length + " 个点位只轮询一次，读完自动停止。");
     onceJob.then(function () {
       if (S.polling && !Object.keys(pollGroups(master).continuous).length) {
         S.polling = false;
@@ -1100,9 +1106,9 @@ function togglePolling() {
   } else {
     setNotice("主站轮询已开始：共 " + master.watch.length + " 个点位，" +
       (once.length ? once.length + " 个间隔为 0 只轮询一次，" : "") +
-      continuousTotal + " 个按间隔持续轮询（" +
-      Object.keys(groups).map(function (k) { return k + "s×" + groups[k].length + "点"; }).join("、") +
-      "），同间隔同区同 Unit 合并一次请求；间隔是每条命令发完、收到响应后等待的时间。");
+      continuousTotal + " 个按指令发送间隔持续轮询（" +
+      Object.keys(groups).map(function (k) { return k + "ms×" + groups[k].length + "点"; }).join("、") +
+      "），同间隔同区同 Unit 合并一次请求；发送完一条指令等待该时间才发送下一条。");
   }
   renderMaster();
 }
@@ -1322,10 +1328,10 @@ function renderMasterPointEditor() {
       esc(val("unit", w && w.unit ? w.unit : "")) +
       '" placeholder="如 ℃" class="input"></label>';
   }
-  html += '<label><span class="label">轮询间隔 s 秒（0=按设备间隔 ' + (master.pollIntervalSec || 0) +
-    's，都为 0 只轮询一次；可填 0.1/1/10，每条命令后等待）</span>' +
-    '<input name="pollIntervalSec" type="number" min="0" max="3600" step="0.1" value="' +
-    esc(val("pollIntervalSec", w ? (w.pollIntervalSec || 0) : 0)) + '" class="input"></label>' +
+  html += '<label><span class="label">指令发送间隔 ms（0=按设备间隔 ' + (master.pollIntervalMs || 0) +
+    'ms，都为 0 只轮询一次；发送完一条指令等待该时间才发送下一条）</span>' +
+    '<input name="pollIntervalMs" type="number" min="0" max="3600000" step="1" value="' +
+    esc(val("pollIntervalMs", w ? (w.pollIntervalMs || 0) : 0)) + '" class="input"></label>' +
     '</div>' +
     '<p class="desc">地址可填协议地址（如 10，站号用左边 Unit ID），也可直接填 1!' + refAddr(area, 10) +
     " 这种 Unit!参考地址，站号以 ! 前面的为准。" +
@@ -1345,14 +1351,14 @@ function renderMasterPointEditor() {
 function deviceFormDefaults(deviceType, device) {
   if (device) return clone(device);
   if (deviceType === "master") {
-    // 主站不填 Unit ID（站号在点位上）；轮询间隔默认 0 ms = 只轮询一次
+    // 主站不填 Unit ID（站号在点位上）；指令发送间隔默认 0ms = 只轮询一次
     return {name: "新主站", host: "127.0.0.1",
       port: S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502,
-      protocol: "tcp", timeoutSec: 3, pollIntervalSec: 0, autoConnect: false};
+      protocol: "tcp", timeoutSec: 3, pollIntervalMs: 0, autoConnect: false};
   }
   var nextUnit = Math.min(247, Math.max.apply(null, S.cfg.slaves.map(function (x) { return x.unitId; }).concat([0])) + 1);
   return {name: "新从站", unitId: nextUnit,
-    port: S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502, protocol: "tcp",
+    port: S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502, protocol: "both",
     rtuCrcCheck: true, autoStart: true,
     coilCount: 0, discreteCount: 0, holdingCount: 0, inputCount: 0};
 }
@@ -1415,12 +1421,12 @@ function deviceFormHtml(ed) {
     html += '<label><span class="label">要连接的 IP / 主机名</span><input name="host" type="text" maxlength="255" value="' +
       esc(f.host || "127.0.0.1") + '" placeholder="192.168.1.10" class="input"></label>' +
       num("port", "端口", f.port, 1, 65535) +
-      num("pollIntervalSec", "轮询间隔 s 秒（默认 0=只轮询一次，可填 0.1/1/10，每条命令后等待）",
-          f.pollIntervalSec === undefined ? 0 : f.pollIntervalSec, 0, 3600, 0.1) +
+      num("pollIntervalMs", "指令发送间隔 ms（默认 0=只轮询一次；发送完一条指令需要等待一定时间才发送下一条）",
+          f.pollIntervalMs === undefined ? 0 : f.pollIntervalMs, 0, 3600000, 1) +
       num("timeoutSec", "超时（秒）", f.timeoutSec, 0.5, 30, 0.5) +
       '<label style="display:flex;align-items:center;gap:8px;font-size:14px">' +
       '<input name="autoConnect" type="checkbox"' + (f.autoConnect ? " checked" : "") +
-      ' style="width:20px;height:20px">是否自动连接（开启后程序启动就连接该设备并开始轮询，间隔 0 只轮询一次）</label>';
+      ' style="width:20px;height:20px">是否自动连接（开启后启动系统就自动连接设备，并且开始按配置轮询）</label>';
   } else {
     html += num("unitId", "Unit ID（站号 1~247）", f.unitId, 1, 247) +
       num("port", "监听端口", f.port, 1, 65535) +
@@ -1445,14 +1451,14 @@ function deviceFormHtml(ed) {
         }).join("") + "</select></label>");
   }
   html += '<label class="span2"><span class="label">协议</span><select name="protocol" class="input" aria-label="协议">' +
+    (isMaster ? "" : '<option value="both"' + (f.protocol === "both" ? " selected" : "") +
+      ">Modbus RTU 和 TCP 双协议（默认，同一端口自动识别）</option>") +
     '<option value="tcp"' + (f.protocol === "tcp" ? " selected" : "") + ">标准 Modbus TCP</option>" +
     '<option value="rtu"' + (f.protocol === "rtu" ? " selected" : "") + ">TCP 转 RTU（RTU over TCP，带 CRC）</option>" +
-    (isMaster ? "" : '<option value="both"' + (f.protocol === "both" ? " selected" : "") +
-      ">同时支持 TCP 和 RTU（同一端口自动识别）</option>") +
     "</select></label></div></form>" +
     '<p class="desc">' + (isMaster
-      ? "主站（连接从站设备调试）不填 Unit ID，站号在点位上（如 1!10001）。轮询间隔是每条命令发完、收到响应后等待的时间；自动连接开启后启动就连接并开始轮询。保存后在主站调试里新增点位；默认没有点位。"
-      : "四区数量只是地址范围。新建从站默认套用默认点位模板（四区示例点位，可改选其他模板或不使用）；模板只在新建时套用，不影响已有设备。自己加模板：把 .yaml 放进项目根 templates/ 目录，刷新页面即可选。") + "</p>";
+      ? "主站（连接从站设备调试）不填 Unit ID，站号在点位上（如 1!10001）。指令发送间隔默认 0ms：发送完一条指令需要等待一定时间才发送下一条，0 只轮询一次。保存后在主站调试里新增点位；默认没有点位。"
+      : "四区数量只是地址范围。新建从站默认协议为 Modbus RTU 和 TCP 双协议，并默认套用默认点位模板（四区示例点位，可改选其他模板或不使用）；模板只在新建时套用，不影响已有设备。自己加模板：把 .yaml 放进项目根 templates/ 目录，刷新页面即可选。") + "</p>";
   return html;
 }
 function renderDeviceEditor() {
@@ -1472,18 +1478,18 @@ function renderDeviceEditor() {
     '<button type="button" class="' + (ed.mode === "form" ? "btn-active" : "btn") +
     '" aria-pressed="' + (ed.mode === "form") + '" data-action="device-mode" data-mode="form">图形填写</button>' +
     '<button type="button" class="' + (ed.mode === "yaml" ? "btn-active" : "btn") +
-    '" aria-pressed="' + (ed.mode === "yaml") + '" data-action="device-mode" data-mode="yaml">YAML 导入 / 编辑</button></div>';
+    '" aria-pressed="' + (ed.mode === "yaml") + '" data-action="device-mode" data-mode="yaml">导入单设备（包含点位）/ YAML 编辑</button></div>';
   if (ed.mode === "form") {
     html += deviceFormHtml(ed);
   } else {
-    html += '<p class="desc">直接改 YAML、粘贴导出的设备 YAML，或导入 .yaml 文件。' +
+    html += '<p class="desc">导入单设备（包含点位）：直接改 YAML、粘贴「导出单设备（包含点位）」导出的内容，或导入单设备 .yaml 文件。备份文件请用顶部「恢复」，点位文件请用点位区「导入点位」，选错会报错。' +
       (isMaster ? "host/port 是要连接的地址，站号在点位 unit_id 上（也可写 address: \"1!40011\"），watch 只写配置里有的点位。"
                 : "counts 是四区地址范围，points 只写配置里有的点位，rtu_crc_check 控制 RTU 是否校验 CRC。") +
       (device ? "保存时点位以这里的 YAML 为准：文件里没有的区/点位会被删除。" : "") + "</p>" +
       '<div class="flexwrap" style="margin-top:8px">' +
-      '<label class="btn" style="cursor:pointer">导入 YAML 文件' +
-      '<input type="file" id="deviceYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的设备 YAML 文件" class="hidden"></label>' +
-      '<button type="button" class="btn" data-action="export-device-yaml-text">导出本设备 YAML（含点位）</button></div>' +
+      '<label class="btn" style="cursor:pointer">导入单设备文件' +
+      '<input type="file" id="deviceYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的单设备文件（包含点位）" class="hidden"></label>' +
+      '<button type="button" class="btn" data-action="export-device-yaml-text">导出单设备（包含点位）</button></div>' +
       '<textarea id="deviceYamlText" class="yaml-text" aria-label="设备 YAML" spellcheck="false" placeholder="加载 YAML 中…">' +
       esc(ed.yaml) + "</textarea>";
   }
@@ -1495,7 +1501,7 @@ function renderDeviceEditor() {
     '<button type="button" class="btn-primary" data-action="' + (ed.mode === "form" ? "save-device-form" : "save-device-yaml") + '">' +
     (device ? "保存设备" : "添加设备") + "</button>" +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
-    (device && (isMaster || S.cfg.slaves.length > 1)
+    (device
       ? '<button type="button" class="btn-danger" style="margin-left:auto" data-action="delete-device">' +
         (ed.confirmDelete ? "确认删除" + (isMaster ? "" : "（含点位）") : "删除设备") + "</button>"
       : "") +
@@ -1543,16 +1549,16 @@ function saveDeviceForm() {
     var timeoutSec = Number(f.timeoutSec);
     if (!host || /\s/.test(host)) { fail("IP / 主机名不能为空，也不能带空格，如 192.168.1.10。"); return; }
     if (!isFinite(timeoutSec) || timeoutSec < 0.5 || timeoutSec > 30) { fail("超时要在 0.5~30 秒。"); return; }
-    var pollSec = Number(f.pollIntervalSec);
-    if (!isFinite(pollSec) || pollSec < 0 || pollSec > 3600) {
-      fail("轮询间隔填 0（只轮询一次）或正数秒，如 0.1、1、10、100。"); return;
+    var pollMs = Number(f.pollIntervalMs);
+    if (!isFinite(pollMs) || pollMs < 0 || pollMs > 3600000) {
+      fail("指令发送间隔填 0ms（只轮询一次）或正数 ms，如 100、1000、10000。"); return;
     }
     var oldM = ed.device;
     deviceId = oldM ? oldM.id : uid();
     var master = {id: deviceId, name: name, host: host, port: port,
       defaultUnitId: oldM ? (oldM.defaultUnitId || 1) : 1,
       protocol: f.protocol === "rtu" ? "rtu" : "tcp", timeoutSec: timeoutSec,
-      pollIntervalSec: pollSec, autoConnect: f.autoConnect === true,
+      pollIntervalMs: Math.round(pollMs), autoConnect: f.autoConnect === true,
       scan: oldM ? oldM.scan : {coil: {start: 0, count: 24}, discrete: {start: 0, count: 16},
         holding: {start: 0, count: 20}, input: {start: 0, count: 20}},
       watch: oldM ? oldM.watch : []};
@@ -1627,7 +1633,7 @@ function renderMasterEditor() {
     '<label><span class="label">IP / 主机名</span><input name="host" type="text" maxlength="255" value="' +
     esc(m ? m.host : "127.0.0.1") + '" placeholder="192.168.1.10" class="input"></label>' +
     '<label><span class="label">端口</span><input name="port" type="number" min="1" max="65535" value="' + (m ? m.port : 502) + '" class="input"></label>' +
-    '<label><span class="label">轮询间隔 s 秒（0=只轮询一次，可填 0.1/1/10，每条命令后等待）</span><input name="pollIntervalSec" type="number" min="0" max="3600" step="0.1" value="' + (m ? (m.pollIntervalSec || 0) : 0) + '" class="input"></label>' +
+    '<label><span class="label">指令发送间隔 ms（默认 0=只轮询一次；发送完一条指令需要等待一定时间才发送下一条）</span><input name="pollIntervalMs" type="number" min="0" max="3600000" step="1" value="' + (m ? (m.pollIntervalMs || 0) : 0) + '" class="input"></label>' +
     '<label><span class="label">超时（秒）</span><input name="timeoutSec" type="number" min="0.5" max="30" step="0.5" value="' + (m ? m.timeoutSec : 3) + '" class="input"></label>' +
     '<label class="span2"><span class="label">协议</span><select id="masterProtocol" class="input" aria-label="协议">' +
     '<option value="tcp"' + (ed.protocol === "tcp" ? " selected" : "") + ">标准 Modbus TCP（MBAP 头）</option>" +
@@ -1635,8 +1641,8 @@ function renderMasterEditor() {
     "</select></label></div>" +
     '<label style="display:flex;align-items:center;gap:8px;font-size:14px">' +
     '<input name="autoConnect" type="checkbox"' + (m && m.autoConnect ? " checked" : "") +
-    ' style="width:20px;height:20px">是否自动连接（开启后程序启动就连接该设备并开始轮询）</label>' +
-    '<p class="desc">站号在点位上（如 1!10001），这里不填 Unit ID；改连接参数不会清掉点位。轮询间隔是每条命令发完、收到响应后等待的时间。</p>' +
+    ' style="width:20px;height:20px">是否自动连接（开启后启动系统就自动连接设备，并且开始按配置轮询）</label>' +
+    '<p class="desc">站号在点位上（如 1!10001），这里不填 Unit ID；改连接参数不会清掉点位。指令发送间隔是发送完一条指令、收到响应后等待的时间（ms）。</p>' +
     (ed.error ? '<p class="error-text">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap"><button type="submit" class="btn-primary">保存连接</button>' +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
@@ -1654,8 +1660,8 @@ function openImportMasterPoints() {
 function renderImportMasterPoints() {
   var ed = S.editor;
   var master = curMaster();
-  var html = '<p class="desc">把点位 YAML 导入当前主站设备「' + esc(master.name) +
-    "」。粘贴「导出本区点位 YAML」导出的内容，或选择 .yaml 文件；" +
+  var html = '<p class="desc">导入点位到当前主站设备「' + esc(master.name) +
+    "」。粘贴「导出点位」导出的内容（备份/单设备文件选错会报错），或选择 .yaml 文件；" +
     "这个区的点位以导入文件为准：先删除现有本区点位再导入，文件里没有的" +
     "本区点位会被删掉，其他区的点位不动。当前选中区是" + AREA[S.area].label +
     "，YAML 里没写 area 的点位按这个区导入。</p>" +
@@ -1663,13 +1669,13 @@ function renderImportMasterPoints() {
     '<label class="btn" style="cursor:pointer">选择 YAML 文件' +
     '<input type="file" id="masterPointsYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的点位 YAML 文件" class="hidden"></label></div>' +
     '<textarea id="masterPointsYamlText" class="yaml-text" style="height:224px" aria-label="粘贴要导入的点位 YAML" spellcheck="false" ' +
-    'placeholder="area: holding&#10;points:&#10;  - unit_id: 1&#10;    address: 10&#10;    name: 产量计数器&#10;    poll_interval_s: 1&#10;    decimals: 1&#10;    unit: 个">' +
+    'placeholder="area: holding&#10;points:&#10;  - unit_id: 1&#10;    address: 10&#10;    name: 产量计数器&#10;    poll_interval_ms: 1000&#10;    decimals: 1&#10;    unit: 个">' +
     esc(ed.text) + "</textarea>" +
     (ed.error ? '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap" style="margin-top:12px">' +
     '<button type="button" class="btn-primary" data-action="do-import-master-points">导入点位</button>' +
     '<button type="button" class="btn" data-action="close-editor">取消</button></div>';
-  $("modalRoot").innerHTML = modalHtml("导入点位 YAML · " + master.name, html, true);
+  $("modalRoot").innerHTML = modalHtml("导入点位 · " + master.name, html, true);
   var fileInput = $("masterPointsYamlFile");
   if (fileInput) {
     fileInput.addEventListener("change", function (ev) {
@@ -1689,8 +1695,8 @@ function openImportSlavePoints() {
 function renderImportSlavePoints() {
   var ed = S.editor;
   var slave = curSlave();
-  var html = '<p class="desc">把点位 YAML 导入当前从站「' + esc(slave.name) +
-    "」。粘贴「导出本区点位 YAML」导出的内容，或选择 .yaml 文件；" +
+  var html = '<p class="desc">导入点位到当前从站「' + esc(slave.name) +
+    "」。粘贴「导出点位」导出的内容（备份/单设备文件选错会报错），或选择 .yaml 文件；" +
     "这个区的点位以导入文件为准：先删除现有本区点位再导入，文件里没有的" +
     "本区点位会被删掉，其他区的点位不动。当前选中区是" + AREA[S.area].label +
     "，YAML 里没写 area 的点位按这个区导入。字段：address/name/value/writable/" +
@@ -1705,7 +1711,7 @@ function renderImportSlavePoints() {
     '<div class="flexwrap" style="margin-top:12px">' +
     '<button type="button" class="btn-primary" data-action="do-import-slave-points">导入点位</button>' +
     '<button type="button" class="btn" data-action="close-editor">取消</button></div>';
-  $("modalRoot").innerHTML = modalHtml("导入点位 YAML · " + slave.name, html, true);
+  $("modalRoot").innerHTML = modalHtml("导入点位 · " + slave.name, html, true);
   var fileInput = $("slavePointsYamlFile");
   if (fileInput) {
     fileInput.addEventListener("change", function (ev) {
@@ -1797,7 +1803,7 @@ document.addEventListener("click", function (ev) {
     var dtype = btn.getAttribute("data-type") || "slave";
     downloadUrl("/api/devices/" + dtype + "/" + encodeURIComponent(btn.getAttribute("data-id")) + ".yaml");
     var expDevice = dtype === "master" ? master : slave;
-    setNotice("已导出本设备 YAML（含点位）：这台设备配置里四个区的点位都在里面（" +
+    setNotice("已导出单设备（包含点位）：这台设备配置里四个区的点位都在里面（" +
       (expDevice ? devicePointCountsText(dtype, expDevice) : "") +
       "），与当前选中的区无关。在「添加设备」里选" + (dtype === "master" ? "主站" : "从站") + "导入就能加回来。");
   } else if (action === "select-area") {
@@ -1869,15 +1875,53 @@ document.addEventListener("click", function (ev) {
     var exportCount = masterAreaPointCount(master, S.area);
     downloadUrl("/api/masters/" + encodeURIComponent(master.id) +
       "/points.yaml?area=" + encodeURIComponent(S.area));
-    setNotice("已导出本区点位 YAML：主站「" + master.name + "」" + AREA[S.area].label +
+    setNotice("已导出点位：主站「" + master.name + "」" + AREA[S.area].label +
       "区共 " + exportCount + " 个点位（只含这个区配置里有的点位，不含其他区和连接参数）。");
   } else if (action === "export-slave-points") {
     if (!slave) { setNotice("还没有从站设备。"); return; }
     if (S.area === "runtime") { setNotice("先选线圈/离散输入/保持寄存器/输入寄存器区，再导出本区点位。"); return; }
     downloadUrl("/api/slaves/" + encodeURIComponent(slave.id) +
       "/points.yaml?area=" + encodeURIComponent(S.area));
-    setNotice("已导出本区点位 YAML：从站「" + slave.name + "」" + AREA[S.area].label +
+    setNotice("已导出点位：从站「" + slave.name + "」" + AREA[S.area].label +
       "区共 " + slaveAreaPointCount(slave, S.area) + " 个点位（只含这个区配置里有的点位）。");
+  } else if (action === "clear-slave-points" || action === "clear-master-points") {
+    // 清空本区点位：点两次确认，删完落盘（刷新/重启不回来）
+    var isMasterClear = action === "clear-master-points";
+    var clearDevice = isMasterClear ? master : slave;
+    if (!clearDevice) { setNotice(isMasterClear ? "还没有主站设备。" : "还没有从站设备。"); return; }
+    if (S.area === "runtime") { setNotice("先选线圈/离散输入/保持寄存器/输入寄存器区，再清空本区点位。"); return; }
+    var clearCount = isMasterClear ? masterAreaPointCount(master, S.area)
+                                   : slaveAreaPointCount(slave, S.area);
+    if (!clearCount) { setNotice(AREA[S.area].label + "区已经没有点位了。"); return; }
+    var clearKey = action + ":" + clearDevice.id + ":" + S.area;
+    if (S.confirmClearPoints !== clearKey) {
+      S.confirmClearPoints = clearKey;
+      btn.textContent = "确认清空本区 " + clearCount + " 个点位";
+      setNotice("再点一次「确认清空」删除" + (isMasterClear ? "主站" : "从站") + "「" +
+        clearDevice.name + "」" + AREA[S.area].label + "区全部 " + clearCount +
+        " 个点位，其他区不动。");
+      setTimeout(function () {
+        if (S.confirmClearPoints === clearKey) {
+          S.confirmClearPoints = "";
+          btn.textContent = "清空本区点位";
+        }
+      }, 5000);
+      return;
+    }
+    S.confirmClearPoints = "";
+    var nextClear = clone(S.cfg);
+    if (isMasterClear) {
+      nextClear.masters.forEach(function (m) {
+        if (m.id === master.id) m.watch = m.watch.filter(function (w) { return w.area !== S.area; });
+      });
+    } else {
+      nextClear.points = nextClear.points.filter(function (pt) {
+        return !(pt.slaveId === slave.id && pt.area === S.area);
+      });
+    }
+    saveConfig(nextClear, "已清空" + (isMasterClear ? "主站" : "从站") + "「" +
+      clearDevice.name + "」" + AREA[S.area].label + "区全部 " + clearCount +
+      " 个点位，其他区不动。", true);
   } else if (action === "import-slave-points") {
     openImportSlavePoints();
   } else if (action === "do-import-slave-points") {
@@ -1985,7 +2029,7 @@ document.addEventListener("click", function (ev) {
     if (!edImp.confirm) {
       edImp.confirm = true; edImp.text = impText; edImp.error = "";
       renderImportAll();
-      setNotice("导入会替换当前全部从站、点位和主站连接。再点一次确认。");
+      setNotice("恢复会替换当前全部从站、点位和主站连接。再点一次确认。");
       return;
     }
     api("/api/import", {text: impText}).then(function (data) {
@@ -1997,12 +2041,12 @@ document.addEventListener("click", function (ev) {
       S.logScope = {kind: "all", id: ""};
       S.scanResults = {}; S.watchValues = {}; S.pointValues = {}; S.writeFeedback = {}; S.masterPage = 0; S.rangeStart = 0;
       closeEditor();
-      setNotice("导入完成：" + S.cfg.slaves.length + " 个从站、" + S.cfg.points.length + " 个点位、" + S.cfg.masters.length + " 个主站连接。");
+      setNotice("恢复完成：" + S.cfg.slaves.length + " 个从站、" + S.cfg.points.length + " 个点位、" + S.cfg.masters.length + " 个主站连接。");
       renderAll();
       refreshState();
       pollLogs();
     }).catch(function (e) {
-      edImp.error = "导入失败：" + e.message; edImp.text = impText; edImp.confirm = false;
+      edImp.error = "恢复失败：" + e.message; edImp.text = impText; edImp.confirm = false;
       renderImportAll();
     });
   } else if (action === "reset-example") {
@@ -2075,7 +2119,7 @@ document.addEventListener("click", function (ev) {
     saveDeviceForm();
   } else if (action === "export-device-yaml-text" || action === "export-slave-yaml-text") {
     var yamlText = $("deviceYamlText").value;
-    downloadText((S.editor.deviceType === "master" ? "master_device.yaml" : "slave_device.yaml"),
+    downloadText("modbus-device-" + ((S.editor.device && S.editor.device.name) || "device").replace(/[\\/:*?"<>|\s]+/g, "-") + ".yaml",
       yamlText, "text/yaml;charset=utf-8");
   } else if (action === "save-device-yaml" || action === "save-slave-yaml") {
     var eds = S.editor;
@@ -2288,11 +2332,11 @@ document.addEventListener("submit", function (ev) {
     var mName = String(fd.name || "").trim().slice(0, 60);
     var mDec = AREA[mArea].bit ? 0 : Number(fd.decimals);
     var mEngUnit = AREA[mArea].bit ? "" : String(fd.unit || "").trim().slice(0, 16);
-    var mInterval = Number(fd.pollIntervalSec);
+    var mInterval = Number(fd.pollIntervalMs);
     function failMp(msg) {
       edm2.error = msg;
       edm2.form = {unitId: fd.unitId, address: fd.address, name: fd.name,
-        decimals: fd.decimals, unit: fd.unit, pollIntervalSec: fd.pollIntervalSec};
+        decimals: fd.decimals, unit: fd.unit, pollIntervalMs: fd.pollIntervalMs};
       renderMasterPointEditor();
     }
     if (!parsed) {
@@ -2307,8 +2351,8 @@ document.addEventListener("submit", function (ev) {
       failMp("地址要在 0~65535（协议地址，0 起）。"); return;
     }
     if (!Number.isInteger(mDec) || mDec < 0 || mDec > 6) { failMp("小数点位数要在 0~6。"); return; }
-    if (!isFinite(mInterval) || mInterval < 0 || mInterval > 3600) {
-      failMp("轮询间隔要在 0~3600 秒（0=按设备间隔，都为 0 只轮询一次，可填 0.1/1/10）。"); return;
+    if (!isFinite(mInterval) || mInterval < 0 || mInterval > 3600000) {
+      failMp("指令发送间隔要在 0~3600000 ms（0=按设备间隔，都为 0 只轮询一次）。"); return;
     }
     var existedBefore = !!watchAt(master, mArea, mUnitId, mAddr);
     var editingSame = !edm2.isNew && edm2.unitId === mUnitId && edm2.address === mAddr;
@@ -2332,7 +2376,7 @@ document.addEventListener("submit", function (ev) {
       }
       if (!entry) {
         entry = {id: uid(), area: mArea, unitId: mUnitId, address: mAddr, name: "",
-          pollIntervalSec: 0, decimals: 0, unit: ""};
+          pollIntervalMs: 0, decimals: 0, unit: ""};
         m.watch.push(entry);
       }
       entry.unitId = mUnitId;
@@ -2340,7 +2384,7 @@ document.addEventListener("submit", function (ev) {
       entry.name = mName;
       entry.decimals = mDec;
       entry.unit = mEngUnit;
-      entry.pollIntervalSec = mInterval;
+      entry.pollIntervalMs = Math.round(mInterval);
       m.defaultUnitId = mUnitId;  // 下次新增点位默认沿用这个站号
       savedEntry = entry;
       var cards = m.watch.filter(function (x) { return x.area === mArea; })
@@ -2359,12 +2403,12 @@ document.addEventListener("submit", function (ev) {
           : "已新增" + AREA[mArea].label + "点位 " + ref +
             (mName ? "「" + mName + "」" : "") + "并保存。")
       : AREA[mArea].label + " " + ref + " 设置已保存" +
-        (mInterval ? "，轮询间隔 " + mInterval + " ms。"
+        (mInterval ? "，指令发送间隔 " + Math.round(mInterval) + " ms。"
                    : "，间隔 0（按设备间隔，都为 0 只轮询一次）。");
     saveConfig(nextMp, saveMsg, true)
       .then(function () {
         if (S.polling && savedEntry) {
-          var iv = savedEntry.pollIntervalSec || master.pollIntervalSec;
+          var iv = savedEntry.pollIntervalMs || master.pollIntervalMs;
           if (iv) pollDueGroups[iv] = Date.now() + iv;
         }
         renderMaster();
@@ -2426,20 +2470,20 @@ document.addEventListener("submit", function (ev) {
     var mname = String(fd.name || "").trim();
     var host = String(fd.host || "").trim();
     var port = Number(fd.port);
-    var pollSec2 = Number(fd.pollIntervalSec);
+    var pollMs2 = Number(fd.pollIntervalMs);
     var timeoutSec = Number(fd.timeoutSec);
     function failM(msg) { edm.error = msg; renderMasterEditor(); }
     if (!mname) { failM("给连接起个名字。"); return; }
     if (!host || /\s/.test(host)) { failM("IP / 主机名不能为空，也不能带空格，如 192.168.1.10 或 127.0.0.1。"); return; }
     if (!Number.isInteger(port) || port < 1 || port > 65535) { failM("端口要在 1~65535。"); return; }
-    if (!isFinite(pollSec2) || pollSec2 < 0 || pollSec2 > 3600) { failM("轮询间隔填 0（只轮询一次）或正数秒，如 0.1、1、10。"); return; }
+    if (!isFinite(pollMs2) || pollMs2 < 0 || pollMs2 > 3600000) { failM("指令发送间隔填 0ms（只轮询一次）或正数 ms，如 100、1000、10000。"); return; }
     if (!isFinite(timeoutSec) || timeoutSec < 0.5 || timeoutSec > 30) { failM("超时要在 0.5~30 秒。"); return; }
     var old = edm.master;
     var newMaster = {
       id: old ? old.id : uid(), name: mname, host: host, port: port,
       defaultUnitId: old ? (old.defaultUnitId || 1) : 1,
       protocol: edm.protocol, timeoutSec: timeoutSec,
-      pollIntervalSec: pollSec2, autoConnect: fd.autoConnect === "on",
+      pollIntervalMs: Math.round(pollMs2), autoConnect: fd.autoConnect === "on",
       scan: old ? old.scan : {coil: {start: 0, count: 24}, discrete: {start: 0, count: 16},
         holding: {start: 0, count: 20}, input: {start: 0, count: 20}},
       watch: old ? old.watch : []
@@ -2502,18 +2546,18 @@ function openImportAll() {
 }
 function renderImportAll() {
   var ed = S.editor;
-  var html = '<p class="desc">导入全部设备（整份配置：所有主从站及点位），会替换当前配置。支持 YAML（推荐）、旧 JSON，或点位 CSV。' +
+  var html = '<p class="desc">恢复：导入备份文件（全部设备整份配置：所有主从站及点位），会替换当前配置。支持备份 YAML（推荐）、旧 JSON，或点位 CSV。单设备文件请用「添加设备 / 编辑设备」导入，点位文件请用点位区「导入点位」，选错会报错。' +
     '配置保存在 <code>' + esc(S.configFile || "modbus_config.yaml") + '</code>，接口文档在 <code>/docs</code>。</p>' +
     '<div class="flexwrap" style="margin-top:8px">' +
     '<label class="btn" style="cursor:pointer">选择 YAML / JSON / CSV 文件' +
-    '<input type="file" id="importAllFile" accept=".yaml,.yml,.json,.csv,.txt" aria-label="选择要导入的配置文件" class="hidden"></label></div>' +
-    '<textarea id="importAllText" class="import-text" aria-label="粘贴要导入的整份配置" spellcheck="false" ' +
+    '<input type="file" id="importAllFile" accept=".yaml,.yml,.json,.csv,.txt" aria-label="选择要恢复的备份文件" class="hidden"></label></div>' +
+    '<textarea id="importAllText" class="import-text" aria-label="粘贴要恢复的备份内容" spellcheck="false" ' +
     'placeholder="slaves:&#10;  - name: 1号从站&#10;    unit_id: 1&#10;    port: 502&#10;    counts: {coil: 24, discrete: 16, holding: 1000, input: 100}">' +
     esc(ed.text) + "</textarea>" +
     (ed.error ? '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap" style="margin-top:12px">' +
     '<button type="button" class="btn-primary" data-action="do-import-all">' +
-    (ed.confirm ? "确认替换当前配置" : "导入") + "</button>" +
+    (ed.confirm ? "确认恢复（替换当前配置）" : "恢复") + "</button>" +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
     '<button type="button" class="btn-danger" style="margin-left:auto" data-action="reset-example">' +
     (ed.confirmReset ? "确认恢复示例" : "恢复示例配置") + "</button></div>" +
@@ -2522,7 +2566,7 @@ function renderImportAll() {
     '<input name="webPort" type="number" min="1" max="65535" value="' + (S.cfg ? S.cfg.webPort : 8080) +
     '" class="input webport-input"></label>' +
     '<button type="submit" class="btn">保存端口</button></form>';
-  $("modalRoot").innerHTML = modalHtml("导入全部设备（整份配置）", html, true);
+  $("modalRoot").innerHTML = modalHtml("恢复（导入备份）", html, true);
   var fileInput = $("importAllFile");
   if (fileInput) {
     fileInput.addEventListener("change", function (ev) {
@@ -2531,7 +2575,7 @@ function renderImportAll() {
       file.text().then(function (text) {
         ed.text = text; ed.confirm = false; ed.error = "";
         renderImportAll();
-        setNotice("已读入文件「" + file.name + "」，确认无误后点导入。");
+        setNotice("已读入备份文件「" + file.name + "」，确认无误后点恢复。");
       });
     });
   }
@@ -2553,7 +2597,7 @@ function renderImportAll() {
 }
 $("btnExportAll").addEventListener("click", function () {
   downloadUrl("/api/config.yaml");
-  setNotice("已导出全部设备 YAML（整份配置：所有主站、从站及点位）。");
+  setNotice("已备份：全部设备整份配置已导出（文件名 modbus-backup-时间.yaml），恢复时点顶部「恢复」导入。");
 });
 $("btnImportAll").addEventListener("click", openImportAll);
 function applyState(data) {

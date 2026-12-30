@@ -39,14 +39,15 @@ def _num(v, fallback, lo, hi):
     return min(hi, max(lo, n))
 
 
-def _poll_sec(obj):
-    """轮询间隔秒（可小数，如 0.1/1/10，默认 0=只轮询一次）。
-    旧配置 pollIntervalMs 毫秒自动除以 1000 迁移（如 1000->1、500->0.5）。"""
+def _poll_ms(obj):
+    """指令发送间隔 ms（默认 0=只轮询一次；>0 发送完一条指令等待该
+    时间才发送下一条）。上一版 pollIntervalSec 秒自动乘 1000 迁移
+    （1->1000、0.1->100），不丢设置。"""
     if isinstance(obj, dict):
-        if obj.get("pollIntervalSec") is not None:
-            return _num(obj.get("pollIntervalSec"), 0, 0, 3600)
         if obj.get("pollIntervalMs") is not None:
-            return _num(obj.get("pollIntervalMs"), 0, 0, 3600000) / 1000.0
+            return int(round(_num(obj.get("pollIntervalMs"), 0, 0, 3600000)))
+        if obj.get("pollIntervalSec") is not None:
+            return int(round(_num(obj.get("pollIntervalSec"), 0, 0, 3600) * 1000))
     return 0
 
 
@@ -59,13 +60,13 @@ def default_master():
     # 主站设备本身不带 Unit ID：Unit 在点位上（1!10001 写法），
     # defaultUnitId 只是新增点位/手动发送时的默认站号。
     return {"id": "master-1", "name": "本机从站", "host": "127.0.0.1", "port": 502,
-            "defaultUnitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalSec": 0,
+            "defaultUnitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 0,
             "autoConnect": False,
             "scan": default_scan(),
             "watch": [{"id": "watch-1", "area": "holding", "unitId": 1, "address": 10,
-                       "name": "产量计数器", "pollIntervalSec": 0},
+                       "name": "产量计数器", "pollIntervalMs": 0},
                       {"id": "watch-2", "area": "coil", "unitId": 1, "address": 3,
-                       "name": "报警灯", "pollIntervalSec": 0.5}]}
+                       "name": "报警灯", "pollIntervalMs": 500}]}
 
 
 def sanitize_master(m, seen_ids):
@@ -103,7 +104,7 @@ def sanitize_master(m, seen_ids):
                 "unitId": unit_id,
                 "address": address,
                 "name": _safe_name(w.get("name"), ""),
-                "pollIntervalSec": _poll_sec(w),
+                "pollIntervalMs": _poll_ms(w),
                 # 小数点：显示值 = 原始值 / 10^decimals（如 250 -> 25.0），写入反算
                 "decimals": int(round(_num(w.get("decimals"), 0, 0, 6))),
                 "unit": _safe_name(w.get("unit"), "")[:16],
@@ -117,10 +118,10 @@ def sanitize_master(m, seen_ids):
         "defaultUnitId": default_unit,
         "protocol": "rtu" if m.get("protocol") == "rtu" else "tcp",
         "timeoutSec": _num(m.get("timeoutSec"), 3, 0.5, 30),
-        # 轮询间隔秒（可小数）：默认 0。点位没设间隔时按它；两者都为 0
-        # 该点位只轮询一次（读一遍就停）。旧毫秒字段自动迁移。
-        "pollIntervalSec": _poll_sec(m),
-        # 是否自动连接：开启时程序启动就连接该设备并开始轮询（默认关）
+        # 指令发送间隔 ms：默认 0。点位没设间隔时按它；两者都为 0
+        # 该点位只轮询一次（读一遍就停）。上一版秒字段自动迁移。
+        "pollIntervalMs": _poll_ms(m),
+        # 是否自动连接：开启后启动系统就自动连接设备，并且开始按配置轮询（默认关）
         "autoConnect": m.get("autoConnect") is True,
         "scan": scan,
         "watch": watch,
@@ -144,7 +145,8 @@ def sanitize_config(raw):
             continue
         unit_id = int(round(_num(s.get("unitId"), 1, 1, 247)))
         port = int(round(_num(s.get("port"), 502, 1, 65535)))
-        protocol = s.get("protocol") if s.get("protocol") in ("tcp", "rtu", "both") else "tcp"
+        # 添加从站默认协议：Modbus RTU 和 TCP 双协议
+        protocol = s.get("protocol") if s.get("protocol") in ("tcp", "rtu", "both") else "both"
         if (port, unit_id) in seen_unit_port:
             continue
         # 同端口可混 tcp/rtu/both：端口自动按双协议识别帧格式
@@ -170,8 +172,8 @@ def sanitize_config(raw):
             "holdingCount": int(round(_num(s.get("holdingCount"), 0, 0, 65536))),
             "inputCount": int(round(_num(s.get("inputCount"), 0, 0, 65536))),
         })
-    if not slaves:
-        raise ValueError("至少要有一个从站")
+    # 允许一个从站都没有：用户可以把从站全部删除，之后再添加；
+    # 点位在下面按 slaveId 过滤，没有从站时自然为空。
     slave_by_id = {s["id"]: s for s in slaves}
     kinds = ("static", "increment", "decrement", "random", "toggle", "sine")
     seen_points = set()
@@ -229,7 +231,7 @@ def sanitize_config(raw):
                 masters.append(sanitize_master(m, seen_master_ids))
     ui_raw = raw.get("ui") if isinstance(raw.get("ui"), dict) else {}
     ui = {
-        "slaveId": ui_raw.get("slaveId") if ui_raw.get("slaveId") in slave_by_id else slaves[0]["id"],
+        "slaveId": ui_raw.get("slaveId") if ui_raw.get("slaveId") in slave_by_id else (slaves[0]["id"] if slaves else ""),
         "masterId": ui_raw.get("masterId") if any(m["id"] == ui_raw.get("masterId") for m in masters)
                     else (masters[0]["id"] if masters else ""),
         "area": ui_raw.get("area") if ui_raw.get("area") in AREAS else "coil",
@@ -247,7 +249,9 @@ def sanitize_config(raw):
 # ------------------------------------------------- YAML schema (snake_case)
 
 YAML_HEADER = (
-    "# Modbus 调试工具配置（YAML）\n"
+    "# Modbus 调试工具备份文件（整份配置：所有主站、从站及点位）\n"
+    "# 恢复：在网页顶部点「恢复」，导入这个文件会替换当前全部配置。\n"
+    "# export_kind: backup=备份 / device=单设备（包含点位）/ points=点位，三种文件不要混导。\n"
     "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU，both=同一端口同时支持两种（从站）；area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
     "# behavior: static 固定 / increment 自增 / decrement 自减 / random 随机 / toggle 翻转 / sine 正弦\n"
 )

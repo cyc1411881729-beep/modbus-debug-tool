@@ -1,7 +1,10 @@
 """FastAPI 网页与接口层。"""
 import json
 import random
+import re
+from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
 from . import PROGRAM_VERSION
 from .config.convert import (config_to_yaml, device_to_yaml, master_area_points_to_yaml,
@@ -22,10 +25,27 @@ from .modbus.master import (master_connection, master_exchange, master_read_poin
 STATIC_DIR = Path(__file__).parent / "static"
 
 
+def _stamp():
+    return datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _safe_file_part(name):
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "-", str(name or "")).strip("-")
+    return cleaned[:40] or "device"
+
+
+def _attachment(filename):
+    """下载文件名区分三种导出：备份 modbus-backup-时间.yaml、
+    单设备 modbus-device-设备名-时间.yaml、
+    点位 modbus-points-设备名-区名-时间.yaml。"""
+    return {"Content-Disposition":
+            "attachment; filename*=UTF-8''" + quote(filename)}
+
+
 def slave_template_yaml(unit_id, port):
     header = (
         "# 用 YAML 添加从站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的设备 YAML，或导入 .yaml 文件。\n"
-        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU，both=同一端口同时支持两种（自动识别）\n"
+        "# protocol: both=Modbus RTU 和 TCP 双协议（默认，同一端口自动识别），tcp=标准 Modbus TCP，rtu=TCP 转 RTU\n"
         "# area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
         "# behavior: static 固定，或 {kind: increment, interval_sec: 5, step: 1, min: 0, max: 100} 自增（还有 decrement/random/toggle/sine）\n"
         "# counts 只是地址范围（默认点位为空，只有 points 里写的才有）；rtu_crc_check 是否校验 RTU 的 CRC（默认 true）；auto_start 是否自动启动监听（默认 true）\n"
@@ -35,7 +55,7 @@ def slave_template_yaml(unit_id, port):
         "name": "新从站",
         "unit_id": unit_id,
         "port": port,
-        "protocol": "tcp",
+        "protocol": "both",
         "rtu_crc_check": True,
         "auto_start": True,
         "counts": {"coil": 0, "discrete": 0, "holding": 0, "input": 0},
@@ -55,9 +75,9 @@ def master_template_yaml(port=502):
     header = (
         "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
         "# host/port 是要连接的地址；主站设备不填 Unit ID，站号在点位上（界面显示 1!40011）\n"
-        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；poll_interval_s 轮询间隔秒（可小数如 0.1/1/10，默认 0=只轮询一次，每条命令后等待）；auto_connect 是否自动连接（启动就连接并开始轮询，默认 false）\n"
+        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；poll_interval_ms 指令发送间隔 ms（默认 0=只轮询一次；>0 发送完一条指令等待该时间才发送下一条）；auto_connect 是否自动连接（开启后启动系统就自动连接设备，并且开始按配置轮询，默认 false）\n"
         "# watch 是点位（默认空，只有写了的才有）：unit_id 站号，address 协议地址（0 起，也可写 \"1!40011\"），\n"
-        "# 点位 poll_interval_s 没设/为 0 按设备间隔，都为 0 只轮询一次；decimals 小数点；unit 工程单位\n"
+        "# 点位 poll_interval_ms 没设/为 0 按设备间隔，都为 0 只轮询一次；decimals 小数点；unit 工程单位\n"
     )
     return header + yaml_dump({"device": {
         "type": "master",
@@ -67,10 +87,10 @@ def master_template_yaml(port=502):
         "default_unit_id": 1,
         "protocol": "tcp",
         "timeout_sec": 3,
-        "poll_interval_s": 0,
+        "poll_interval_ms": 0,
         "auto_connect": False,
         "watch": [{"area": "holding", "unit_id": 1, "address": 10, "name": "产量计数器",
-                   "poll_interval_s": 0, "decimals": 0, "unit": ""}],
+                   "poll_interval_ms": 0, "decimals": 0, "unit": ""}],
     }})
 
 
@@ -169,7 +189,8 @@ def create_app(manager):
         addresses: list[int] = []
         points: list[dict[str, Any]] = []  # [{unitId, address}]，点位带站号
         poll: bool = False
-        intervalSec: float = 0  # 命令间隔秒：一条命令后等待再发下一条
+        intervalMs: float = 0  # 指令发送间隔 ms：发送完一条指令等待该时间才发送下一条
+        intervalSec: float = 0  # 旧版秒字段兼容（前端已改 intervalMs）
 
     class MasterWriteRequest(BaseModel):
         conn: dict[str, Any]
@@ -214,21 +235,21 @@ def create_app(manager):
     def api_state():
         return manager.state()
 
-    @app.get("/api/config.yaml", summary="导出整份配置 YAML（只含配置里实际存在的点位）")
+    @app.get("/api/config.yaml", summary="备份：导出全部设备整份配置 YAML")
     def api_config_yaml():
         return PlainTextResponse(
             config_to_yaml(manager.config),
             media_type="text/yaml; charset=utf-8",
-            headers={"Content-Disposition": 'attachment; filename="modbus_config.yaml"'})
+            headers=_attachment("modbus-backup-%s.yaml" % _stamp()))
 
-    @app.get("/api/masters.yaml", summary="导出主站连接 YAML（含扫描/轮询/点位设置）")
+    @app.get("/api/masters.yaml", summary="导出主站连接 YAML（含扫描/指令发送间隔/点位设置）")
     def api_masters_yaml_export():
         return PlainTextResponse(
             masters_to_yaml(manager.config["masters"]),
             media_type="text/yaml; charset=utf-8",
-            headers={"Content-Disposition": 'attachment; filename="modbus_masters.yaml"'})
+            headers=_attachment("modbus-masters-%s.yaml" % _stamp()))
 
-    @app.get("/api/slaves/{slave_id}.yaml", summary="导出单个设备 YAML")
+    @app.get("/api/slaves/{slave_id}.yaml", summary="导出单设备（包含点位）YAML")
     def api_slave_yaml_export(slave_id: str):
         slave = next((s for s in manager.config["slaves"] if s["id"] == slave_id), None)
         if slave is None:
@@ -236,8 +257,8 @@ def create_app(manager):
         return PlainTextResponse(
             device_to_yaml(slave, manager.config["points"]),
             media_type="text/yaml; charset=utf-8",
-            headers={"Content-Disposition":
-                     'attachment; filename="device_unit%d_%d.yaml"' % (slave["unitId"], slave["port"])})
+            headers=_attachment("modbus-device-%s-%s.yaml"
+                                % (_safe_file_part(slave["name"]), _stamp())))
 
     @app.get("/api/slave-template", summary="添加从站的 YAML 模板")
     def api_slave_template(unit_id: int = Query(1, ge=1, le=247),
@@ -254,7 +275,7 @@ def create_app(manager):
             raise ValueError("type 只能是 slave（从站）或 master（主站）")
         return {"yaml": slave_template_yaml(unit_id, port)}
 
-    @app.get("/api/devices/{device_type}/{device_id}.yaml", summary="导出单个设备 YAML（主站/从站）")
+    @app.get("/api/devices/{device_type}/{device_id}.yaml", summary="导出单设备（包含点位）YAML（主站/从站）")
     def api_device_yaml_export(device_type: str, device_id: str):
         if device_type == "slave":
             slave = next((s for s in manager.config["slaves"] if s["id"] == device_id), None)
@@ -263,20 +284,20 @@ def create_app(manager):
             return PlainTextResponse(
                 device_to_yaml(slave, manager.config["points"]),
                 media_type="text/yaml; charset=utf-8",
-                headers={"Content-Disposition":
-                         'attachment; filename="slave_unit%d_%d.yaml"' % (slave["unitId"], slave["port"])})
+                headers=_attachment("modbus-device-%s-%s.yaml"
+                                    % (_safe_file_part(slave["name"]), _stamp())))
         if device_type == "master":
             master = next((m for m in manager.config["masters"] if m["id"] == device_id), None)
             if master is None:
                 return fail("主站设备不存在", 404)
             return PlainTextResponse(
                 master_device_to_yaml(master), media_type="text/yaml; charset=utf-8",
-                headers={"Content-Disposition":
-                         'attachment; filename="master_%s_%d.yaml"' % (master["host"], master["port"])})
+                headers=_attachment("modbus-device-%s-%s.yaml"
+                                    % (_safe_file_part(master["name"]), _stamp())))
         return fail("设备类型只能是 slave 或 master", 404)
 
     @app.get("/api/masters/{master_id}/points.yaml",
-             summary="导出一台主站设备一个区的点位设置 YAML（主站调试本区点位）")
+             summary="导出点位：一台主站设备一个区的点位 YAML")
     def api_master_points_yaml_export(master_id: str, area: str = Query("holding")):
         if area not in AREAS:
             return fail("area 只能是 coil / discrete / holding / input")
@@ -286,12 +307,12 @@ def create_app(manager):
         return PlainTextResponse(
             master_area_points_to_yaml(master, area),
             media_type="text/yaml; charset=utf-8",
-            headers={"Content-Disposition":
-                     'attachment; filename="master_%s_%s_points.yaml"'
-                     % (master["host"], area)})
+            headers=_attachment("modbus-points-%s-%s-%s.yaml"
+                                % (_safe_file_part(master["name"]),
+                                   AREA_LABEL[area], _stamp())))
 
     @app.post("/api/masters/{master_id}/points-yaml",
-              summary="导入点位 YAML 到一台主站设备（文件涉及的区以导入为准替换，其他区不动）")
+              summary="导入点位到一台主站设备（文件涉及的区以导入为准替换，其他区不动）")
     def api_master_points_yaml_import(master_id: str, req: MasterPointsYamlRequest):
         if req.area not in AREAS:
             raise ValueError("area 只能是 coil / discrete / holding / input。")
@@ -327,7 +348,7 @@ def create_app(manager):
                 area_counts[entry["area"]] = area_counts.get(entry["area"], 0) + 1
             summary = "、".join("%s %d 个" % (AREA_LABEL[a], area_counts.get(a, 0))
                                  for a in AREAS if a in areas) or "0 个"
-            log("config", "已导入点位 YAML 到主站「%s」：%s（替换导入，删除旧点位 %d 个，"
+            log("config", "已导入点位到主站「%s」：%s（替换导入，删除旧点位 %d 个，"
                 "文件没涉及的区不动）" % (master["name"], summary, deleted),
                 master_id=master["id"], port=master["port"])
             return {"ok": True, "config": cfg, "warnings": warnings,
@@ -335,7 +356,7 @@ def create_app(manager):
                     "areaCounts": area_counts, "summary": summary}
 
     @app.get("/api/slaves/{slave_id}/points.yaml",
-             summary="导出一台从站一个区的点位 YAML（从站点位区本区点位）")
+             summary="导出点位：一台从站一个区的点位 YAML")
     def api_slave_points_yaml_export(slave_id: str, area: str = Query("holding")):
         if area not in AREAS:
             return fail("area 只能是 coil / discrete / holding / input")
@@ -345,12 +366,12 @@ def create_app(manager):
         return PlainTextResponse(
             slave_area_points_to_yaml(slave, manager.config["points"], area),
             media_type="text/yaml; charset=utf-8",
-            headers={"Content-Disposition":
-                     'attachment; filename="slave_unit%d_%s_points.yaml"'
-                     % (slave["unitId"], area)})
+            headers=_attachment("modbus-points-%s-%s-%s.yaml"
+                                % (_safe_file_part(slave["name"]),
+                                   AREA_LABEL[area], _stamp())))
 
     @app.post("/api/slaves/{slave_id}/points-yaml",
-              summary="导入点位 YAML 到一台从站（文件涉及的区以导入为准替换，其他区不动）")
+              summary="导入点位到一台从站（文件涉及的区以导入为准替换，其他区不动）")
     def api_slave_points_yaml_import(slave_id: str, req: SlavePointsYamlRequest):
         if req.area not in AREAS:
             raise ValueError("area 只能是 coil / discrete / holding / input。")
@@ -388,7 +409,7 @@ def create_app(manager):
                 area_counts[entry["area"]] = area_counts.get(entry["area"], 0) + 1
             summary = "、".join("%s %d 个" % (AREA_LABEL[a], area_counts.get(a, 0))
                                  for a in AREAS if a in areas) or "0 个"
-            log("config", "已导入点位 YAML 到从站「%s」：%s（替换导入，删除旧点位 %d 个，"
+            log("config", "已导入点位到从站「%s」：%s（替换导入，删除旧点位 %d 个，"
                 "文件没涉及的区不动）" % (slave["name"], summary, deleted),
                 slave_id=slave["id"], port=slave["port"])
             return {"ok": True, "config": cfg, "warnings": warnings,
@@ -521,15 +542,15 @@ def create_app(manager):
         log("config", "已恢复示例配置")
         return {"ok": True, "config": cfg, "warnings": warnings}
 
-    @app.post("/api/import", summary="导入整份配置（YAML/JSON/CSV，替换当前配置）")
+    @app.post("/api/import", summary="恢复：导入备份整份配置（YAML/JSON/CSV，替换当前配置）")
     def api_import(req: ImportRequest):
         cfg = parse_import_text(req.text)
         cfg, warnings = manager.apply_config(cfg)
-        log("config", "导入完成：%d 个从站、%d 个点位、%d 个主站连接"
+        log("config", "恢复完成：%d 个从站、%d 个点位、%d 个主站连接"
             % (len(cfg["slaves"]), len(cfg["points"]), len(cfg["masters"])))
         return {"ok": True, "config": cfg, "warnings": warnings}
 
-    @app.post("/api/slave-yaml", summary="用 YAML 添加/编辑单个从站（含点位）")
+    @app.post("/api/slave-yaml", summary="导入单设备（包含点位）：添加/编辑单个从站")
     def api_slave_yaml(req: SlaveYamlRequest):
         slave, points = parse_slave_yaml(req.yaml)
         with manager.lock:
@@ -575,7 +596,7 @@ def create_app(manager):
                     "deleted": deleted, "summary": summary}
 
 
-    @app.post("/api/device-yaml", summary="用 YAML 添加/编辑单个设备（type=slave|master）")
+    @app.post("/api/device-yaml", summary="导入单设备（包含点位）：添加/编辑单个设备（type=slave|master）")
     def api_device_yaml(req: DeviceYamlRequest):
         if req.type == "slave":
             result = api_slave_yaml(SlaveYamlRequest(yaml=req.yaml, existing_id=req.existing_id))
@@ -735,7 +756,7 @@ def create_app(manager):
                             for _ in range(8)),
                         "area": req.area, "unitId": unit_id,
                         "address": address, "name": "",
-                        "pollIntervalSec": 0, "decimals": 0, "unit": ""})
+                        "pollIntervalMs": 0, "decimals": 0, "unit": ""})
                     have.add((unit_id, req.area, address))
                     added += 1
             cfg, warnings = manager.apply_config(current, quiet=True)
@@ -754,7 +775,7 @@ def create_app(manager):
     @app.post("/api/master/read-points",
               summary="主站调试：一次读多个点位（同间隔同 Unit 合并，points 带站号）")
     def api_master_read_points(req: MasterReadPointsRequest):
-        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll, points=req.points, interval_sec=req.intervalSec)
+        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll, points=req.points, interval_sec=(req.intervalMs / 1000.0 if req.intervalMs else req.intervalSec))
 
     @app.post("/api/master/write", summary="主站调试：写线圈/保持寄存器")
     def api_master_write(req: MasterWriteRequest):

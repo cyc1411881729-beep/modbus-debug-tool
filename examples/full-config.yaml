@@ -1,5 +1,6 @@
-# 整份配置示例：网页底部「导入」粘贴/导入会替换当前配置，
+# 备份示例（全部设备）：网页顶部「恢复」导入会替换当前配置，
 # 也可以改名成 modbus_config.yaml 放在项目根目录，重启后加载。
+export_kind: backup  # backup=备份 / device=单设备（包含点位）/ points=点位
 web_port: 8080
 slaves:
   - type: slave
@@ -20,7 +21,7 @@ masters:
     default_unit_id: 1
     protocol: tcp
     timeout_sec: 3
-    poll_interval_s: 0
+    poll_interval_ms: 0
     watch:
-      - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_s: 0}
+      - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_ms: 0}
 ui: {slave_id: slave-1, master_id: master-1, area: coil}
