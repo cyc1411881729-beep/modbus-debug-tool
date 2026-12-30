@@ -206,16 +206,16 @@ def main():
         "    unit_id: 1\n"
         "    protocol: tcp\n"
         "    timeout_sec: 3\n"
-        "    poll_interval_ms: 0\n"
+        "    poll_interval_s: 0\n"
         "    scan:\n"
         "      coil: {start: 0, count: 4}\n"
         "      discrete: {start: 0, count: 3}\n"
         "      holding: {start: 0, count: 5}\n"
         "      input: {start: 0, count: 2}\n"
         "    watch:\n"
-        "      - {area: holding, address: 10, name: 保持点位甲, poll_interval_ms: 0, decimals: 1, unit: 个}\n"
-        "      - {area: coil, address: 3, name: 线圈点位乙, poll_interval_ms: 0}\n"
-        "      - {area: input, address: 1, name: 输入点位丙, poll_interval_ms: 0}\n"
+        "      - {area: holding, address: 10, name: 保持点位甲, poll_interval_s: 0, decimals: 1, unit: 个}\n"
+        "      - {area: coil, address: 3, name: 线圈点位乙, poll_interval_s: 0}\n"
+        "      - {area: input, address: 1, name: 输入点位丙, poll_interval_s: 0}\n"
         "ui: {slave_id: slave-1, master_id: master-1, area: holding}\n"
         % (web_port, slave_port, slave_port), encoding="utf-8")
 
@@ -236,13 +236,14 @@ def main():
               "defaultUnitId=%s watch=%s" % (master.get("defaultUnitId"),
                                              [(w.get("unitId"), w["area"], w["address"])
                                               for w in master["watch"]]))
-        check("轮询间隔字段 ms：设备默认 0（只轮询一次）",
-              master.get("pollIntervalMs") == 0)
+        check("轮询间隔字段秒：设备默认 0（只轮询一次）",
+              master.get("pollIntervalSec") == 0)
         app_js = client.get("/static/app.js")
         check("前端文案：0=只轮询一次（无「不轮询」误导）",
               "只轮询一次" in app_js and "不轮询的点位" not in app_js
               and "每条命令后等待" in app_js and "运行数据" in app_js
-              and "是否自动连接" in app_js and "点位模板" in app_js)
+              and "是否自动连接" in app_js and "点位模板" in app_js
+              and "poll-interval" not in app_js and "轮询间隔 s 秒" in app_js)
 
         # 全部设备层：导出只含配置点位（主站 3 + 从站 1），不按范围生成
         exported_all = client.get("/api/config.yaml")
@@ -291,7 +292,7 @@ def main():
             "type": "master", "existing_id": master_id,
             "yaml": "device:\n  type: master\n  name: 自检主站\n"
                     "  host: 127.0.0.1\n  port: %d\n  protocol: tcp\n"
-                    "  poll_interval_ms: 0\n  watch:\n"
+                    "  poll_interval_s: 0\n  watch:\n"
                     "    - {area: holding, address: \"1!40011\", name: 保持点位甲, decimals: 1, unit: 个}\n"
                     "    - {area: holding, unit_id: 2, address: 10, name: 二号站保持}\n"
                     "    - {area: coil, address: \"1!00004\", name: 线圈点位乙}\n"
@@ -324,9 +325,9 @@ def main():
             "/api/masters/%s/points-yaml" % master_id,
             {"area": "holding",
              "yaml": "area: holding\npoints:\n"
-                     "  - {unit_id: 1, address: 10, name: 保持点位甲改名, poll_interval_ms: 0, decimals: 1, unit: 个}\n"
-                     "  - {unit_id: 2, address: 10, name: 二号站保持, poll_interval_ms: 0}\n"
-                     "  - {unit_id: 1, address: 100, name: 范围外点位, poll_interval_ms: 0}\n"})
+                     "  - {unit_id: 1, address: 10, name: 保持点位甲改名, poll_interval_s: 0, decimals: 1, unit: 个}\n"
+                     "  - {unit_id: 2, address: 10, name: 二号站保持, poll_interval_s: 0}\n"
+                     "  - {unit_id: 1, address: 100, name: 范围外点位, poll_interval_s: 0}\n"})
         watch = watch_of(client, master_id)
         check("本区点位导入替换：旧点位 55 删除、文件点位为准",
               resp.get("deleted") == 1
@@ -563,16 +564,16 @@ def main():
         finally:
             custom_tpl.unlink(missing_ok=True)
 
-        # 命令间隔：两段命令之间等待 intervalMs（地址 10 与 50 分段）
+        # 命令间隔秒：两段命令之间等待 intervalSec=0.4（地址 10 与 50 分段）
         master = master_of(client, master_id)
         t0 = time.monotonic()
         r = client.post_json("/api/master/read-points",
                              {"conn": master, "area": "holding",
                               "points": [{"unitId": 1, "address": 10},
                                          {"unitId": 1, "address": 50}],
-                              "poll": True, "intervalMs": 400})
+                              "poll": True, "intervalSec": 0.4})
         elapsed = time.monotonic() - t0
-        check("命令间隔等待：两条命令间隔>=设定值（400ms）",
+        check("命令间隔等待：两条命令间隔>=设定值（0.4s）",
               elapsed >= 0.38 and len(r.get("segments", [])) == 2,
               "elapsed=%.2fs segments=%s" % (elapsed, r.get("segments")))
 
@@ -640,7 +641,7 @@ def main():
         state = client.get_json("/api/state")
         cfg = state["config"]
         cfg["masters"][0]["autoConnect"] = True
-        cfg["masters"][0]["pollIntervalMs"] = 0
+        cfg["masters"][0]["pollIntervalSec"] = 0
         client.post_json("/api/config", {"config": cfg, "quiet": True})
         auto_ok = False
         for _ in range(25):
@@ -659,6 +660,28 @@ def main():
         exported = client.get("/api/devices/master/%s.yaml" % master_id)
         check("自动连接字段进 YAML 导出（auto_connect: true）",
               "auto_connect: true" in exported)
+        # 旧毫秒迁移：poll_interval_ms 1000->1s、点位 500->0.5s，小数秒保留
+        client.post_json("/api/device-yaml",
+                         {"type": "master", "existing_id": master_id,
+                          "yaml": "device:\n  type: master\n  name: 迁移测试\n"
+                                  "  host: 127.0.0.1\n  port: %d\n  protocol: tcp\n"
+                                  "  poll_interval_ms: 1000\n  watch:\n"
+                                  "    - {area: holding, unit_id: 1, address: 10, "
+                                  "name: 迁移点位, poll_interval_ms: 500}\n"
+                                  "    - {area: coil, unit_id: 1, address: 1, "
+                                  "name: 小数点位, poll_interval_s: 0.1}\n" % slave_port})
+        mm = master_of(client, master_id)
+        check("旧 poll_interval_ms 自动迁移成秒（1000->1、500->0.5，0.1 保留）",
+              mm.get("pollIntervalSec") == 1 and
+              any(w["area"] == "holding" and w.get("pollIntervalSec") == 0.5
+                  for w in mm["watch"]) and
+              any(w["area"] == "coil" and w.get("pollIntervalSec") == 0.1
+                  for w in mm["watch"]),
+              "device=%s watch=%s" % (mm.get("pollIntervalSec"),
+                  [(w["area"], w.get("pollIntervalSec")) for w in mm["watch"]]))
+        exported2 = client.get("/api/devices/master/%s.yaml" % master_id)
+        check("导出只写 poll_interval_s 不写旧毫秒字段",
+              "poll_interval_s: 1" in exported2 and "poll_interval_ms:" not in exported2)
     except Exception as e:
         check("自检执行", False, "%s: %s" % (type(e).__name__, e))
     finally:

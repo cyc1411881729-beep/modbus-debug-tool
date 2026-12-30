@@ -237,7 +237,7 @@ function renderSlaveCard() {
       '<span style="font-weight:700">主站 · ' + esc(m.name) + "</span>" +
       '<span class="mono" style="font-size:14px">连接 ' + esc(m.host) + ":" + m.port + "</span>" +
       '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 轮询间隔 " +
-      m.pollIntervalMs + "ms" + (m.pollIntervalMs ? "（每条命令后等待）" : "（只轮询一次）") +
+      (m.pollIntervalSec || 0) + "s" + (m.pollIntervalSec ? "（每条命令后等待）" : "（只轮询一次）") +
       " · 自动连接" + (m.autoConnect ? "开" : "关") + " · 站号在点位上（1!10001）</span>" +
       connBadgeHtml(m) +
       '<span style="margin-left:auto" class="flexwrap">' +
@@ -600,8 +600,7 @@ function pollCountdownText(master, w) {
     if (pollOnceDone[w.id]) return "已只轮询一次";
     return S.polling ? "只轮询一次…" : "只轮询一次（间隔 0）";
   }
-  var intervalText = interval >= 1000
-    ? (Math.round(interval / 100) / 10) + "s" : interval + "ms";
+  var intervalText = interval + "s";
   if (!S.polling) return "未开始轮询 · 间隔 " + intervalText + "（每条命令后等待）";
   if (pollGroupInFlight[interval]) return "轮询中…（命令后等 " + intervalText + "）";
   var due = pollDueGroups[interval];
@@ -741,12 +740,13 @@ function renderMaster() {
   var range = master.scan[area];
   var res = S.scanResults[area];
   if (S.scanUnit === undefined || S.scanUnit === null) S.scanUnit = master.defaultUnitId || 1;
-  var html = '<div class="flexwrap" style="align-items:flex-end">' +
-    '<label><span class="label">开始轮询间隔 ms（0=只轮询一次，每条命令后等待）</span>' +
-    '<input type="number" min="0" max="3600000" step="100" value="' + master.pollIntervalMs +
-    '" aria-label="开始轮询间隔毫秒" class="small-input" style="width:112px" data-setting="poll-interval"></label>' +
+  var html = '<div class="flexwrap" style="align-items:center">' +
     '<button type="button" class="' + (S.polling ? "btn" : "btn-primary") + '" aria-pressed="' + S.polling +
     '" data-action="toggle-polling">' + (S.polling ? "⏸ 停止轮询" : "▶ 开始轮询") + "</button>" +
+    '<span class="meta">设备轮询间隔 ' + (master.pollIntervalSec || 0) + "s" +
+    (master.pollIntervalSec ? "（每条命令后等待，点位没设间隔的按这个）"
+                            : "（只轮询一次，点位自己设了间隔的按点位的）") +
+    "，在「编辑设备」里改</span>" +
     connBadgeHtml(master) + "</div>" +
     '<div class="scan-area"><div class="flexwrap" style="align-items:flex-end">' +
     '<span style="font-weight:700;padding-bottom:8px">' + AREA[area].label +
@@ -766,7 +766,7 @@ function renderMaster() {
     "已有的点位不重复添加、保留原名称/小数/单位/间隔设置。点位默认空：也可点右上角「＋ 新增点位」添加" +
     "（地址可填 1!10001 这种 Unit!参考地址），只有配置里有的点位才显示、轮询和导出。" +
     "轮询间隔是每条命令发完、收到响应后等待的时间，再发下一条；间隔 0 = 只轮询一次：点「开始轮询」时全部点位读一遍就停；点位自己设了间隔按自己的持续轮询，" +
-    "没设的按开始轮询间隔。读取时间在状态后面，卡片下方是轮询状态和修改时间。</p>";
+    "没设的按设备轮询间隔（秒）。读取时间在状态后面，卡片下方是轮询状态和修改时间。</p>";
   if (res && res.error) html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
   var cards = master.watch.filter(function (w) { return w.area === area; })
     .sort(function (a, b) { return (a.unitId || 1) - (b.unitId || 1) || a.address - b.address; });
@@ -940,10 +940,10 @@ function writeCard(area, unitId, address, value) {
     });
 }
 function effectiveInterval(master, w) {
-  // 点位自己设了间隔（>0）按自己的持续轮询；没设（0）按开始轮询间隔；
+  // 点位自己设了间隔（>0）按自己的持续轮询；没设（0）按设备间隔；
   // 两者都为 0 = 只轮询一次（开始时读一遍就停），不再是旧版的不轮询。
-  if (w && w.pollIntervalMs) return w.pollIntervalMs;
-  return master.pollIntervalMs || 0;
+  if (w && w.pollIntervalSec) return w.pollIntervalSec;
+  return master.pollIntervalSec || 0;
 }
 function pollGroups(master) {
   // 只轮询配置里有的点位。按实际间隔分组：>0 的持续轮询（同间隔同区
@@ -957,9 +957,9 @@ function pollGroups(master) {
   });
   return {continuous: groups, once: once};
 }
-function readWatchGroup(master, points, intervalMs) {
+function readWatchGroup(master, points, intervalSec) {
   // 一组点位：按区域合并（后端再按 Unit/分段发命令），一区一次请求；
-  // 命令顺序发：一条命令发完、收到响应后等待 intervalMs 再发下一条
+  // 命令顺序发：一条命令发完、收到响应后等待 intervalSec 秒再发下一条
   // （命令间隔，不是固定周期）。后端分段命令之间同样等待。
   var byArea = {};
   points.forEach(function (w) {
@@ -972,14 +972,14 @@ function readWatchGroup(master, points, intervalMs) {
   var chain = Promise.resolve();
   areas.forEach(function (area, areaIdx) {
     chain = chain.then(function () {
-      if (areaIdx && intervalMs) {
-        return new Promise(function (resolve) { setTimeout(resolve, intervalMs); });
+      if (areaIdx && intervalSec) {
+        return new Promise(function (resolve) { setTimeout(resolve, intervalSec * 1000); });
       }
-    }).then(function () { return readWatchArea(master, area, byArea[area], intervalMs); });
+    }).then(function () { return readWatchArea(master, area, byArea[area], intervalSec); });
   });
   return chain;
 }
-function readWatchArea(master, area, pts, intervalMs) {
+function readWatchArea(master, area, pts, intervalSec) {
   var jobs = [area].map(function () {
     var key = "group:" + area + ":" + pts.map(function (w) {
       return (w.unitId || 1) + "!" + w.address;
@@ -989,7 +989,7 @@ function readWatchArea(master, area, pts, intervalMs) {
     return api("/api/master/read-points", {conn: master, area: area,
       points: pts.map(function (w) {
         return {unitId: w.unitId || 1, address: w.address};
-      }), poll: true, intervalMs: intervalMs || 0})
+      }), poll: true, intervalSec: intervalSec || 0})
       .then(function (data) {
         pts.forEach(function (w) {
           var unitId = w.unitId || 1;
@@ -1023,7 +1023,7 @@ function startPollGroup(master, interval, points) {
   pollGroupInFlight[interval] = true;
   readWatchGroup(master, points, interval).then(function () {
     pollGroupInFlight[interval] = false;
-    if (S.polling) pollDueGroups[interval] = Date.now() + interval;
+    if (S.polling) pollDueGroups[interval] = Date.now() + interval * 1000;
   });
 }
 function pollTick() {
@@ -1088,7 +1088,7 @@ function togglePolling() {
     });
   }
   if (!continuousTotal) {
-    setNotice("开始轮询间隔为 0：全部 " + once.length + " 个点位只轮询一次，读完自动停止。");
+    setNotice("轮询间隔为 0：全部 " + once.length + " 个点位只轮询一次，读完自动停止。");
     onceJob.then(function () {
       if (S.polling && !Object.keys(pollGroups(master).continuous).length) {
         S.polling = false;
@@ -1101,7 +1101,7 @@ function togglePolling() {
     setNotice("主站轮询已开始：共 " + master.watch.length + " 个点位，" +
       (once.length ? once.length + " 个间隔为 0 只轮询一次，" : "") +
       continuousTotal + " 个按间隔持续轮询（" +
-      Object.keys(groups).map(function (k) { return k + "ms×" + groups[k].length + "点"; }).join("、") +
+      Object.keys(groups).map(function (k) { return k + "s×" + groups[k].length + "点"; }).join("、") +
       "），同间隔同区同 Unit 合并一次请求；间隔是每条命令发完、收到响应后等待的时间。");
   }
   renderMaster();
@@ -1322,10 +1322,10 @@ function renderMasterPointEditor() {
       esc(val("unit", w && w.unit ? w.unit : "")) +
       '" placeholder="如 ℃" class="input"></label>';
   }
-  html += '<label><span class="label">轮询间隔 ms（0=按开始轮询间隔 ' + master.pollIntervalMs +
-    '，都为 0 只轮询一次；每条命令后等待）</span>' +
-    '<input name="pollIntervalMs" type="number" min="0" max="3600000" step="100" value="' +
-    esc(val("pollIntervalMs", w ? w.pollIntervalMs : 0)) + '" class="input"></label>' +
+  html += '<label><span class="label">轮询间隔 s 秒（0=按设备间隔 ' + (master.pollIntervalSec || 0) +
+    's，都为 0 只轮询一次；可填 0.1/1/10，每条命令后等待）</span>' +
+    '<input name="pollIntervalSec" type="number" min="0" max="3600" step="0.1" value="' +
+    esc(val("pollIntervalSec", w ? (w.pollIntervalSec || 0) : 0)) + '" class="input"></label>' +
     '</div>' +
     '<p class="desc">地址可填协议地址（如 10，站号用左边 Unit ID），也可直接填 1!' + refAddr(area, 10) +
     " 这种 Unit!参考地址，站号以 ! 前面的为准。" +
@@ -1348,7 +1348,7 @@ function deviceFormDefaults(deviceType, device) {
     // 主站不填 Unit ID（站号在点位上）；轮询间隔默认 0 ms = 只轮询一次
     return {name: "新主站", host: "127.0.0.1",
       port: S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502,
-      protocol: "tcp", timeoutSec: 3, pollIntervalMs: 0, autoConnect: false};
+      protocol: "tcp", timeoutSec: 3, pollIntervalSec: 0, autoConnect: false};
   }
   var nextUnit = Math.min(247, Math.max.apply(null, S.cfg.slaves.map(function (x) { return x.unitId; }).concat([0])) + 1);
   return {name: "新从站", unitId: nextUnit,
@@ -1415,8 +1415,8 @@ function deviceFormHtml(ed) {
     html += '<label><span class="label">要连接的 IP / 主机名</span><input name="host" type="text" maxlength="255" value="' +
       esc(f.host || "127.0.0.1") + '" placeholder="192.168.1.10" class="input"></label>' +
       num("port", "端口", f.port, 1, 65535) +
-      num("pollIntervalMs", "轮询间隔 ms（默认 0=只轮询一次，每条命令后等待）",
-          f.pollIntervalMs === undefined ? 0 : f.pollIntervalMs, 0, 3600000, 100) +
+      num("pollIntervalSec", "轮询间隔 s 秒（默认 0=只轮询一次，可填 0.1/1/10，每条命令后等待）",
+          f.pollIntervalSec === undefined ? 0 : f.pollIntervalSec, 0, 3600, 0.1) +
       num("timeoutSec", "超时（秒）", f.timeoutSec, 0.5, 30, 0.5) +
       '<label style="display:flex;align-items:center;gap:8px;font-size:14px">' +
       '<input name="autoConnect" type="checkbox"' + (f.autoConnect ? " checked" : "") +
@@ -1543,17 +1543,16 @@ function saveDeviceForm() {
     var timeoutSec = Number(f.timeoutSec);
     if (!host || /\s/.test(host)) { fail("IP / 主机名不能为空，也不能带空格，如 192.168.1.10。"); return; }
     if (!isFinite(timeoutSec) || timeoutSec < 0.5 || timeoutSec > 30) { fail("超时要在 0.5~30 秒。"); return; }
-    var pollMs = Number(f.pollIntervalMs);
-    if (!Number.isInteger(pollMs) || pollMs < 0 || pollMs > 3600000 ||
-        (pollMs > 0 && pollMs < 200)) {
-      fail("轮询间隔填 0（只轮询一次）或 200~3600000 ms。"); return;
+    var pollSec = Number(f.pollIntervalSec);
+    if (!isFinite(pollSec) || pollSec < 0 || pollSec > 3600) {
+      fail("轮询间隔填 0（只轮询一次）或正数秒，如 0.1、1、10、100。"); return;
     }
     var oldM = ed.device;
     deviceId = oldM ? oldM.id : uid();
     var master = {id: deviceId, name: name, host: host, port: port,
       defaultUnitId: oldM ? (oldM.defaultUnitId || 1) : 1,
       protocol: f.protocol === "rtu" ? "rtu" : "tcp", timeoutSec: timeoutSec,
-      pollIntervalMs: pollMs, autoConnect: f.autoConnect === true,
+      pollIntervalSec: pollSec, autoConnect: f.autoConnect === true,
       scan: oldM ? oldM.scan : {coil: {start: 0, count: 24}, discrete: {start: 0, count: 16},
         holding: {start: 0, count: 20}, input: {start: 0, count: 20}},
       watch: oldM ? oldM.watch : []};
@@ -1628,7 +1627,7 @@ function renderMasterEditor() {
     '<label><span class="label">IP / 主机名</span><input name="host" type="text" maxlength="255" value="' +
     esc(m ? m.host : "127.0.0.1") + '" placeholder="192.168.1.10" class="input"></label>' +
     '<label><span class="label">端口</span><input name="port" type="number" min="1" max="65535" value="' + (m ? m.port : 502) + '" class="input"></label>' +
-    '<label><span class="label">轮询间隔 ms（0=只轮询一次，每条命令后等待）</span><input name="pollIntervalMs" type="number" min="0" max="3600000" step="100" value="' + (m ? m.pollIntervalMs : 0) + '" class="input"></label>' +
+    '<label><span class="label">轮询间隔 s 秒（0=只轮询一次，可填 0.1/1/10，每条命令后等待）</span><input name="pollIntervalSec" type="number" min="0" max="3600" step="0.1" value="' + (m ? (m.pollIntervalSec || 0) : 0) + '" class="input"></label>' +
     '<label><span class="label">超时（秒）</span><input name="timeoutSec" type="number" min="0.5" max="30" step="0.5" value="' + (m ? m.timeoutSec : 3) + '" class="input"></label>' +
     '<label class="span2"><span class="label">协议</span><select id="masterProtocol" class="input" aria-label="协议">' +
     '<option value="tcp"' + (ed.protocol === "tcp" ? " selected" : "") + ">标准 Modbus TCP（MBAP 头）</option>" +
@@ -1664,7 +1663,7 @@ function renderImportMasterPoints() {
     '<label class="btn" style="cursor:pointer">选择 YAML 文件' +
     '<input type="file" id="masterPointsYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的点位 YAML 文件" class="hidden"></label></div>' +
     '<textarea id="masterPointsYamlText" class="yaml-text" style="height:224px" aria-label="粘贴要导入的点位 YAML" spellcheck="false" ' +
-    'placeholder="area: holding&#10;points:&#10;  - unit_id: 1&#10;    address: 10&#10;    name: 产量计数器&#10;    poll_interval_ms: 1000&#10;    decimals: 1&#10;    unit: 个">' +
+    'placeholder="area: holding&#10;points:&#10;  - unit_id: 1&#10;    address: 10&#10;    name: 产量计数器&#10;    poll_interval_s: 1&#10;    decimals: 1&#10;    unit: 个">' +
     esc(ed.text) + "</textarea>" +
     (ed.error ? '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap" style="margin-top:12px">' +
@@ -2153,7 +2152,7 @@ document.addEventListener("change", function (ev) {
     // 写入框/本地改值框不是设置项：忽略其 change。以前这里无条件
     // renderMaster()，保持寄存器输入失焦触发 change 时整区重渲染把
     // 表单销毁，点「修改」的提交就丢了——表现为保存寄存器无法写入。
-    if (["poll-interval", "scan-start", "scan-count", "scan-unit"].indexOf(setting) < 0) return;
+    if (["scan-start", "scan-count", "scan-unit"].indexOf(setting) < 0) return;
     var master = curMaster();
     if (!master) return;
     var v = Number(el.value);
@@ -2174,16 +2173,7 @@ document.addEventListener("change", function (ev) {
     var target = null;
     next.masters.forEach(function (m) { if (m.id === master.id) target = m; });
     if (!target) return;
-    if (setting === "poll-interval") {
-      if (!Number.isInteger(v) || v < 0 || (v > 0 && v < 200)) {
-        setNotice("开始轮询间隔填 0（只轮询一次）或至少 200 ms。"); renderMaster(); return;
-      }
-      target.pollIntervalMs = Math.min(3600000, v);
-      pollOnceDone = {};
-      setNotice("开始轮询间隔已设为 " + target.pollIntervalMs + " ms 并保存" +
-        (target.pollIntervalMs ? "（点位没设间隔的按这个持续轮询）。"
-                               : "（间隔为 0 的点位只轮询一次；点位自己设了间隔的仍持续轮询）。"));
-    } else if (setting === "scan-start") {
+    if (setting === "scan-start") {
       var a1 = el.getAttribute("data-area");
       target.scan[a1].start = Math.max(0, Math.min(65535, Math.round(v)));
     } else if (setting === "scan-count") {
@@ -2298,11 +2288,11 @@ document.addEventListener("submit", function (ev) {
     var mName = String(fd.name || "").trim().slice(0, 60);
     var mDec = AREA[mArea].bit ? 0 : Number(fd.decimals);
     var mEngUnit = AREA[mArea].bit ? "" : String(fd.unit || "").trim().slice(0, 16);
-    var mInterval = Number(fd.pollIntervalMs);
+    var mInterval = Number(fd.pollIntervalSec);
     function failMp(msg) {
       edm2.error = msg;
       edm2.form = {unitId: fd.unitId, address: fd.address, name: fd.name,
-        decimals: fd.decimals, unit: fd.unit, pollIntervalMs: fd.pollIntervalMs};
+        decimals: fd.decimals, unit: fd.unit, pollIntervalSec: fd.pollIntervalSec};
       renderMasterPointEditor();
     }
     if (!parsed) {
@@ -2317,8 +2307,8 @@ document.addEventListener("submit", function (ev) {
       failMp("地址要在 0~65535（协议地址，0 起）。"); return;
     }
     if (!Number.isInteger(mDec) || mDec < 0 || mDec > 6) { failMp("小数点位数要在 0~6。"); return; }
-    if (!Number.isInteger(mInterval) || mInterval < 0 || mInterval > 3600000) {
-      failMp("轮询间隔要在 0~3600000 ms（0=按开始轮询间隔，都为 0 只轮询一次）。"); return;
+    if (!isFinite(mInterval) || mInterval < 0 || mInterval > 3600) {
+      failMp("轮询间隔要在 0~3600 秒（0=按设备间隔，都为 0 只轮询一次，可填 0.1/1/10）。"); return;
     }
     var existedBefore = !!watchAt(master, mArea, mUnitId, mAddr);
     var editingSame = !edm2.isNew && edm2.unitId === mUnitId && edm2.address === mAddr;
@@ -2342,7 +2332,7 @@ document.addEventListener("submit", function (ev) {
       }
       if (!entry) {
         entry = {id: uid(), area: mArea, unitId: mUnitId, address: mAddr, name: "",
-          pollIntervalMs: 0, decimals: 0, unit: ""};
+          pollIntervalSec: 0, decimals: 0, unit: ""};
         m.watch.push(entry);
       }
       entry.unitId = mUnitId;
@@ -2350,7 +2340,7 @@ document.addEventListener("submit", function (ev) {
       entry.name = mName;
       entry.decimals = mDec;
       entry.unit = mEngUnit;
-      entry.pollIntervalMs = mInterval;
+      entry.pollIntervalSec = mInterval;
       m.defaultUnitId = mUnitId;  // 下次新增点位默认沿用这个站号
       savedEntry = entry;
       var cards = m.watch.filter(function (x) { return x.area === mArea; })
@@ -2370,11 +2360,11 @@ document.addEventListener("submit", function (ev) {
             (mName ? "「" + mName + "」" : "") + "并保存。")
       : AREA[mArea].label + " " + ref + " 设置已保存" +
         (mInterval ? "，轮询间隔 " + mInterval + " ms。"
-                   : "，间隔 0（按开始轮询间隔，都为 0 只轮询一次）。");
+                   : "，间隔 0（按设备间隔，都为 0 只轮询一次）。");
     saveConfig(nextMp, saveMsg, true)
       .then(function () {
         if (S.polling && savedEntry) {
-          var iv = savedEntry.pollIntervalMs || master.pollIntervalMs;
+          var iv = savedEntry.pollIntervalSec || master.pollIntervalSec;
           if (iv) pollDueGroups[iv] = Date.now() + iv;
         }
         renderMaster();
@@ -2436,21 +2426,20 @@ document.addEventListener("submit", function (ev) {
     var mname = String(fd.name || "").trim();
     var host = String(fd.host || "").trim();
     var port = Number(fd.port);
-    var pollMs2 = Number(fd.pollIntervalMs);
+    var pollSec2 = Number(fd.pollIntervalSec);
     var timeoutSec = Number(fd.timeoutSec);
     function failM(msg) { edm.error = msg; renderMasterEditor(); }
     if (!mname) { failM("给连接起个名字。"); return; }
     if (!host || /\s/.test(host)) { failM("IP / 主机名不能为空，也不能带空格，如 192.168.1.10 或 127.0.0.1。"); return; }
     if (!Number.isInteger(port) || port < 1 || port > 65535) { failM("端口要在 1~65535。"); return; }
-    if (!Number.isInteger(pollMs2) || pollMs2 < 0 || pollMs2 > 3600000 ||
-        (pollMs2 > 0 && pollMs2 < 200)) { failM("轮询间隔填 0（只轮询一次）或 200~3600000 ms。"); return; }
+    if (!isFinite(pollSec2) || pollSec2 < 0 || pollSec2 > 3600) { failM("轮询间隔填 0（只轮询一次）或正数秒，如 0.1、1、10。"); return; }
     if (!isFinite(timeoutSec) || timeoutSec < 0.5 || timeoutSec > 30) { failM("超时要在 0.5~30 秒。"); return; }
     var old = edm.master;
     var newMaster = {
       id: old ? old.id : uid(), name: mname, host: host, port: port,
       defaultUnitId: old ? (old.defaultUnitId || 1) : 1,
       protocol: edm.protocol, timeoutSec: timeoutSec,
-      pollIntervalMs: pollMs2, autoConnect: fd.autoConnect === "on",
+      pollIntervalSec: pollSec2, autoConnect: fd.autoConnect === "on",
       scan: old ? old.scan : {coil: {start: 0, count: 24}, discrete: {start: 0, count: 16},
         holding: {start: 0, count: 20}, input: {start: 0, count: 20}},
       watch: old ? old.watch : []

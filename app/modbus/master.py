@@ -823,7 +823,7 @@ def master_scan(raw_conn, area, start, count, poll=False):
 
 
 def master_read_points(raw_conn, area, addresses=None, poll=False, points=None,
-                       interval_ms=0):
+                       interval_sec=0):
     """一次读多个点位（同间隔轮询合并用），按 Unit 分组发请求。
 
     points: [{"unitId": 1, "address": 10}, ...]（新写法，点位带站号）；
@@ -832,7 +832,7 @@ def master_read_points(raw_conn, area, addresses=None, poll=False, points=None,
     且整段不超过协议上限（寄存器 125、位 2000）时合并成一次批量读，
     中间地址一并读回但只取需要的点位；间隔太大自动分段。
     返回 values 键为 "unit:address"，同时保留旧的 "address" 键兼容。
-    interval_ms 是命令间隔：一条命令发完、收到响应（或超时）后，
+    interval_sec 是命令间隔（秒，可小数）：一条命令发完、收到响应（或超时）后，
     等待该时间再发下一条命令（分段/多 Unit 之间），不是固定周期。
     """
     if area not in AREAS:
@@ -873,7 +873,7 @@ def master_read_points(raw_conn, area, addresses=None, poll=False, points=None,
                     continue
             segments.append((a, [a]))
         jobs.extend((unit, start, pts) for start, pts in segments)
-    wait_sec = max(0, min(3600000, int(interval_ms or 0))) / 1000.0
+    wait_sec = max(0.0, min(3600.0, float(interval_sec or 0)))
     for job_idx, (unit, start, pts) in enumerate(jobs):
         if job_idx and wait_sec:
             # 命令间隔：上一条命令已收到响应/超时，等待后再发下一条
@@ -971,16 +971,16 @@ _auto_poll_lock = threading.Lock()
 def _auto_fingerprint(master):
     watch = tuple(sorted(
         (w.get("id", ""), w.get("area"), w.get("unitId", 1),
-         w.get("address"), w.get("pollIntervalMs", 0))
+         w.get("address"), w.get("pollIntervalSec", 0))
         for w in master.get("watch", [])))
     return (master.get("host"), master.get("port"), master.get("protocol"),
-            master.get("timeoutSec"), master.get("pollIntervalMs", 0), watch)
+            master.get("timeoutSec"), master.get("pollIntervalSec", 0), watch)
 
 
 def _effective_interval(master, w):
-    if w and w.get("pollIntervalMs"):
-        return int(w["pollIntervalMs"])
-    return int(master.get("pollIntervalMs") or 0)
+    if w and w.get("pollIntervalSec"):
+        return float(w["pollIntervalSec"])
+    return float(master.get("pollIntervalSec") or 0)
 
 
 def _poll_groups(master):
@@ -994,18 +994,18 @@ def _poll_groups(master):
     return groups, once
 
 
-def _read_group(master, points, interval_ms):
-    """一组点位按区分开顺序读（命令之间等 interval_ms）。返回是否有错。"""
+def _read_group(master, points, interval_sec):
+    """一组点位按区分开顺序读（命令之间等 interval_sec 秒）。返回是否有错。"""
     by_area = {}
     for w in points:
         by_area.setdefault(w["area"], []).append(w)
     had_error = False
     areas = sorted(by_area, key=lambda a: AREAS.index(a))
     for idx, area in enumerate(areas):
-        if idx and interval_ms:
-            time.sleep(interval_ms / 1000.0)
+        if idx and interval_sec:
+            time.sleep(interval_sec)
         result = master_read_points(
-            master, area, poll=True, interval_ms=interval_ms,
+            master, area, poll=True, interval_sec=interval_sec,
             points=[{"unitId": w.get("unitId", 1), "address": w["address"]}
                     for w in by_area[area]])
         if result.get("error"):
@@ -1052,7 +1052,7 @@ def _auto_poll_loop(master, entry):
                 had_error = _read_group(master, groups[interval], interval)
                 entry["state"] = "reconnecting" if had_error else "polling"
                 # 命令间隔：这组命令全部发完/收到响应后，等 interval 再发
-                due[interval] = time.monotonic() + interval / 1000.0
+                due[interval] = time.monotonic() + interval
             if next_due is None or due[interval] < next_due:
                 next_due = due[interval]
         wait = 0.2 if next_due is None else max(

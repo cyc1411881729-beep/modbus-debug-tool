@@ -3,7 +3,7 @@
 一个本地运行的 Modbus 调试工具：既当从站模拟器，又当主站调试客户端。
 网页和接口全部由 **FastAPI** 提供（接口文档在 `/docs`），配置用 **YAML** 保存。
 
-当前版本：2026-12-30-template1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
+当前版本：2026-12-30-pollsec1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
 
 ## 安装与运行
 
@@ -78,7 +78,7 @@ modbus-debug-tool/
 - **设备列表**：主站和从站统一展示（标注类型），点设备看详情和它自己的日志。
 - **添加设备**：点「添加设备」先选类型——**从站**（模拟设备，被主站连接）或
   **主站**（连接从站调试）。两种添加方式可切换：**图形填写**（主站填名称、
-  IP/端口/协议/**轮询间隔 ms（默认 0，每条命令后等待）**/**是否自动连接**，
+  IP/端口/协议/**轮询间隔 s 秒（默认 0，可填 0.1/1/10，每条命令后等待）**/**是否自动连接**，
   **不填 Unit ID，站号在点位上**；从站填名称/Unit ID/端口/协议/四区地址范围/
   **RTU 是否校验 CRC**/**是否自动启动监听**/**点位模板**，不用写 YAML）
   或 **YAML 导入/编辑**（粘贴或导入 `.yaml` 文件，可带点位）。示例见 `examples/`。
@@ -246,11 +246,11 @@ device:
   default_unit_id: 1   # 新增点位时的默认站号
   protocol: tcp
   timeout_sec: 3
-  poll_interval_ms: 0  # 轮询间隔 ms，0=只轮询一次（每条命令后等待）
+  poll_interval_s: 0  # 轮询间隔秒（可小数 0.1/1/10），0=只轮询一次（每条命令后等待）
   auto_connect: false  # 是否自动连接（启动就连接并开始轮询）
   watch:               # 默认点位为空，只有写了的才有
-    - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_ms: 0, decimals: 1, unit: 个}
-    - {area: discrete, address: "1!10001", name: 上限位开关, poll_interval_ms: 500}
+    - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_s: 0, decimals: 1, unit: 个}
+    - {area: discrete, address: "1!10001", name: 上限位开关, poll_interval_s: 0.5}
 ```
 
 整份配置见 `examples/full-config.yaml`。字段说明：
@@ -260,7 +260,7 @@ device:
 - `behavior`：static 固定，或 `{kind: increment, interval_sec: 5, step: 1, min: 0, max: 100}`
   （kind 还有 decrement 自减 / random 随机 / toggle 翻转 / sine 正弦）
 - `writable: false` 表示只读点位，主站写入会被拒绝
-- `poll_interval_ms`：轮询间隔（毫秒，默认 0）；**0 = 只轮询一次**，>0 是每条命令发完、收到响应后等待的时间。
+- `poll_interval_s`：轮询间隔（**秒**，可填小数如 `0.1`、`1`、`10`、`100`，默认 0）；**0 = 只轮询一次**，>0 是每条命令发完、收到响应后等待的时间。主站调试区不再有单独的轮询时间输入框，点「开始轮询」直接按设备配置的间隔走（在「编辑设备」里改）。旧版 `poll_interval_ms`（毫秒）配置文件和 YAML 导入会自动除以 1000 换算成秒（如 1000→1、500→0.5），不丢设置；导出只写新字段 `poll_interval_s`。
 - `auto_connect`（主站）：是否自动连接，默认 `false`；开启后启动自动连接并开始轮询。
 - `auto_start`（从站）：是否自动启动监听，默认 `true`。
   点位自己设了间隔（>0）按自己的持续轮询，没设按设备间隔，两者都为 0 只读一次

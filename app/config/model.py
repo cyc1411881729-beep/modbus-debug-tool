@@ -39,9 +39,15 @@ def _num(v, fallback, lo, hi):
     return min(hi, max(lo, n))
 
 
-def _poll_ms(v):
-    ms = int(round(_num(v, 0, 0, 3600000)))
-    return 200 if 0 < ms < 200 else ms
+def _poll_sec(obj):
+    """轮询间隔秒（可小数，如 0.1/1/10，默认 0=只轮询一次）。
+    旧配置 pollIntervalMs 毫秒自动除以 1000 迁移（如 1000->1、500->0.5）。"""
+    if isinstance(obj, dict):
+        if obj.get("pollIntervalSec") is not None:
+            return _num(obj.get("pollIntervalSec"), 0, 0, 3600)
+        if obj.get("pollIntervalMs") is not None:
+            return _num(obj.get("pollIntervalMs"), 0, 0, 3600000) / 1000.0
+    return 0
 
 
 def default_scan():
@@ -53,13 +59,13 @@ def default_master():
     # 主站设备本身不带 Unit ID：Unit 在点位上（1!10001 写法），
     # defaultUnitId 只是新增点位/手动发送时的默认站号。
     return {"id": "master-1", "name": "本机从站", "host": "127.0.0.1", "port": 502,
-            "defaultUnitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 0,
+            "defaultUnitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalSec": 0,
             "autoConnect": False,
             "scan": default_scan(),
             "watch": [{"id": "watch-1", "area": "holding", "unitId": 1, "address": 10,
-                       "name": "产量计数器", "pollIntervalMs": 0},
+                       "name": "产量计数器", "pollIntervalSec": 0},
                       {"id": "watch-2", "area": "coil", "unitId": 1, "address": 3,
-                       "name": "报警灯", "pollIntervalMs": 500}]}
+                       "name": "报警灯", "pollIntervalSec": 0.5}]}
 
 
 def sanitize_master(m, seen_ids):
@@ -97,7 +103,7 @@ def sanitize_master(m, seen_ids):
                 "unitId": unit_id,
                 "address": address,
                 "name": _safe_name(w.get("name"), ""),
-                "pollIntervalMs": int(round(_num(w.get("pollIntervalMs"), 0, 0, 3600000))),
+                "pollIntervalSec": _poll_sec(w),
                 # 小数点：显示值 = 原始值 / 10^decimals（如 250 -> 25.0），写入反算
                 "decimals": int(round(_num(w.get("decimals"), 0, 0, 6))),
                 "unit": _safe_name(w.get("unit"), "")[:16],
@@ -111,9 +117,9 @@ def sanitize_master(m, seen_ids):
         "defaultUnitId": default_unit,
         "protocol": "rtu" if m.get("protocol") == "rtu" else "tcp",
         "timeoutSec": _num(m.get("timeoutSec"), 3, 0.5, 30),
-        # 开始轮询间隔 ms：默认 0。点位没设间隔时按它；两者都为 0
-        # 该点位只轮询一次（读一遍就停），不再是旧版的「不轮询」。
-        "pollIntervalMs": _poll_ms(m.get("pollIntervalMs")),
+        # 轮询间隔秒（可小数）：默认 0。点位没设间隔时按它；两者都为 0
+        # 该点位只轮询一次（读一遍就停）。旧毫秒字段自动迁移。
+        "pollIntervalSec": _poll_sec(m),
         # 是否自动连接：开启时程序启动就连接该设备并开始轮询（默认关）
         "autoConnect": m.get("autoConnect") is True,
         "scan": scan,

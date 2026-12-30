@@ -55,9 +55,9 @@ def master_template_yaml(port=502):
     header = (
         "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
         "# host/port 是要连接的地址；主站设备不填 Unit ID，站号在点位上（界面显示 1!40011）\n"
-        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；poll_interval_ms 轮询间隔 ms（默认 0=只轮询一次，每条命令后等待）；auto_connect 是否自动连接（启动就连接并开始轮询，默认 false）\n"
+        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；poll_interval_s 轮询间隔秒（可小数如 0.1/1/10，默认 0=只轮询一次，每条命令后等待）；auto_connect 是否自动连接（启动就连接并开始轮询，默认 false）\n"
         "# watch 是点位（默认空，只有写了的才有）：unit_id 站号，address 协议地址（0 起，也可写 \"1!40011\"），\n"
-        "# 点位 poll_interval_ms 没设/为 0 按设备间隔，都为 0 只轮询一次；decimals 小数点；unit 工程单位\n"
+        "# 点位 poll_interval_s 没设/为 0 按设备间隔，都为 0 只轮询一次；decimals 小数点；unit 工程单位\n"
     )
     return header + yaml_dump({"device": {
         "type": "master",
@@ -67,10 +67,10 @@ def master_template_yaml(port=502):
         "default_unit_id": 1,
         "protocol": "tcp",
         "timeout_sec": 3,
-        "poll_interval_ms": 0,
+        "poll_interval_s": 0,
         "auto_connect": False,
         "watch": [{"area": "holding", "unit_id": 1, "address": 10, "name": "产量计数器",
-                   "poll_interval_ms": 0, "decimals": 0, "unit": ""}],
+                   "poll_interval_s": 0, "decimals": 0, "unit": ""}],
     }})
 
 
@@ -169,7 +169,7 @@ def create_app(manager):
         addresses: list[int] = []
         points: list[dict[str, Any]] = []  # [{unitId, address}]，点位带站号
         poll: bool = False
-        intervalMs: int = 0  # 命令间隔：一条命令后等待再发下一条
+        intervalSec: float = 0  # 命令间隔秒：一条命令后等待再发下一条
 
     class MasterWriteRequest(BaseModel):
         conn: dict[str, Any]
@@ -735,7 +735,7 @@ def create_app(manager):
                             for _ in range(8)),
                         "area": req.area, "unitId": unit_id,
                         "address": address, "name": "",
-                        "pollIntervalMs": 0, "decimals": 0, "unit": ""})
+                        "pollIntervalSec": 0, "decimals": 0, "unit": ""})
                     have.add((unit_id, req.area, address))
                     added += 1
             cfg, warnings = manager.apply_config(current, quiet=True)
@@ -754,7 +754,7 @@ def create_app(manager):
     @app.post("/api/master/read-points",
               summary="主站调试：一次读多个点位（同间隔同 Unit 合并，points 带站号）")
     def api_master_read_points(req: MasterReadPointsRequest):
-        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll, points=req.points, interval_ms=req.intervalMs)
+        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll, points=req.points, interval_sec=req.intervalSec)
 
     @app.post("/api/master/write", summary="主站调试：写线圈/保持寄存器")
     def api_master_write(req: MasterWriteRequest):
