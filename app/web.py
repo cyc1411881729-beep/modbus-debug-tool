@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from . import PROGRAM_VERSION
+from .api_docs import API_DESC, OPENAPI_TAGS
 from .config.convert import (config_to_yaml, device_to_yaml, master_area_points_to_yaml,
                              master_device_to_yaml, masters_to_yaml, parse_import_text,
                              parse_master_points_yaml_full, parse_master_yaml,
@@ -96,13 +97,33 @@ def master_template_yaml(port=502):
 
 
 def create_app(manager):
-    from fastapi import FastAPI, Query
+    from fastapi import Body, FastAPI, Path, Query
     from fastapi.responses import (HTMLResponse, JSONResponse, PlainTextResponse, Response,
                                    StreamingResponse)
     from pydantic import BaseModel, Field
     from typing import Any, Optional
 
-    app = FastAPI(title="Modbus 本地调试工具", version=PROGRAM_VERSION)
+    app = FastAPI(
+        title="Modbus 本地调试工具 API",
+        version=PROGRAM_VERSION,
+        description=(
+            "本机 Modbus 调试工具的接口：从站模拟（TCP / RTU over TCP / 双协议）"
+            "+ 主站调试（长连接、多站号、广播丢弃）+ 日志与运行数据。\n\n"
+            "网页界面和这些接口是同一套功能，界面上的每个操作都能在这里找到"
+            "对应接口，自己写脚本调设备也用这套。\n\n"
+            "**先看这几条**：\n"
+            "- 拿当前配置/数值/运行数据：`GET /api/state`；实时变化订 "
+            "`GET /api/events`（SSE）\n"
+            "- 导入导出三种范围分清：备份（全部设备）/ 单设备（包含点位）/ "
+            "点位（一个区），靠 `export_kind` 区分，选错入口会报错\n"
+            "- 导入是替换语义：校验失败不改配置，成功以导入文件为准\n"
+            "- 两个间隔别混：设备指令发送间隔单位 ms（0=不等待），"
+            "点位采集间隔单位 s（最小 0.1，0=只采集一次）\n"
+            "- 主站设备不填 Unit ID，站号在点位上（界面显示 `1!40011`）；"
+            "地址一律协议地址 0 起\n"
+            "- 错误统一返回 `{\"error\": \"中文说明\"}`，400 参数/校验问题，"
+            "404 设备不存在"),
+        openapi_tags=OPENAPI_TAGS)
     from fastapi.staticfiles import StaticFiles
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -115,89 +136,162 @@ def create_app(manager):
             response.headers["Cache-Control"] = "no-cache"
         return response
 
+    # 请求体模型：字段说明/示例只进 /docs 文档，不改变校验行为
+    _CONN_DESC = ("连接参数对象：host IP/主机名（必填）、port 端口（默认 502）、"
+                  "unitId 本次请求站号（主站设备不填 Unit ID，站号在点位上）、"
+                  "protocol tcp=标准 Modbus TCP / rtu=RTU over TCP、"
+                  "timeoutSec 超时秒（0.5~30，默认 3）、id/name 设备 id 与名称"
+                  "（带上日志和运行数据能归到该设备）")
+    _CONN_EXAMPLE = {"id": "master-abc123", "name": "网关", "host": "192.168.1.10",
+                     "port": 502, "unitId": 1, "protocol": "tcp", "timeoutSec": 3}
+    _AREA_DESC = ("区：coil 线圈 / discrete 离散输入 / holding 保持寄存器 / "
+                  "input 输入寄存器")
+    _YAML_DESC = "YAML 文本（粘贴导出文件内容，或读文件后把内容放进来）"
+
     class ConfigRequest(BaseModel):
-        config: dict[str, Any]
-        quiet: bool = False
+        config: dict[str, Any] = Field(
+            description="整份配置对象（结构同 GET /api/state 返回的 config："
+                        "slaves/points/masters/ui），先改再整份提交")
+        quiet: bool = Field(
+            False, description="true 时不记配置变更日志（导入类操作内部用）")
 
     class ImportRequest(BaseModel):
-        text: str = Field(max_length=5_000_000)
+        text: str = Field(max_length=5_000_000,
+                          description="备份文件内容（YAML/JSON/CSV，"
+                                      "export_kind: backup 的整份备份）")
 
     class SlaveYamlRequest(BaseModel):
-        yaml: str = Field(max_length=5_000_000)
-        existing_id: Optional[str] = None
+        yaml: str = Field(max_length=5_000_000, description="单从站 YAML 文本"
+                          "（export_kind: device，包含点位）")
+        existing_id: Optional[str] = Field(
+            None, description="给了 = 编辑该从站（点位以导入为准替换）；"
+                              "不给 = 新建", examples=["slave-abc123"])
 
     class DeviceYamlRequest(BaseModel):
-        type: str = "slave"
-        yaml: str = Field(max_length=5_000_000)
-        existing_id: Optional[str] = None
+        type: str = Field("slave", description="设备类型：slave 从站 / master 主站，"
+                                               "要和 YAML 内容一致",
+                          examples=["slave", "master"])
+        yaml: str = Field(max_length=5_000_000, description="单设备 YAML 文本"
+                          "（export_kind: device，包含四区全部点位）")
+        existing_id: Optional[str] = Field(
+            None, description="给了 = 编辑该设备（点位以导入为准替换，"
+                              "文件里没有的删除）；不给 = 新建")
 
     class MastersYamlRequest(BaseModel):
-        yaml: str = Field(max_length=5_000_000)
-        mode: str = "append"
+        yaml: str = Field(max_length=5_000_000,
+                          description="全部主站连接 YAML 文本（旧接口）")
+        mode: str = Field("append", description="append 追加 / replace 替换全部主站",
+                          examples=["append", "replace"])
 
     class MasterPointsYamlRequest(BaseModel):
-        yaml: str = Field(max_length=5_000_000)
-        area: str = "holding"  # 当前选中区，YAML 没写 area 时套用
+        yaml: str = Field(max_length=5_000_000, description="点位 YAML 文本"
+                          "（export_kind: points）；导入替换文件涉及的区，"
+                          "其他区不动，校验失败不改配置")
+        area: str = Field("holding", description="当前选中区，YAML 没写 area 时套用；"
+                                                 + _AREA_DESC,
+                          examples=["holding"])
 
     class SlavePointsYamlRequest(BaseModel):
-        yaml: str = Field(max_length=5_000_000)
-        area: str = "holding"  # 当前选中区，YAML 没写 area 时套用
+        yaml: str = Field(max_length=5_000_000, description="点位 YAML 文本"
+                          "（export_kind: points，可带 count 生成数量）；"
+                          "导入替换文件涉及的区，其他区不动")
+        area: str = Field("holding", description="当前选中区，YAML 没写 area 时套用；"
+                                                 + _AREA_DESC,
+                          examples=["holding"])
 
     class SlaveFromTemplateRequest(BaseModel):
-        slave: dict[str, Any]  # 图形表单的从站字段（内部格式）
-        template: str = ""  # templates/ 下的模板文件名，空=不使用模板
+        slave: dict[str, Any] = Field(
+            description="图形表单的从站字段（内部格式，字段名同 GET /api/state "
+                        "config 里的从站：name/unitId/port/protocol 等）")
+        template: str = Field(
+            "", description="templates/ 下的模板文件名，空 = 不使用模板（空点位）",
+            examples=["默认从站模板.yaml"])
 
     class SetValueRequest(BaseModel):
-        slaveId: str
-        area: str
-        address: int
-        value: float = 0
+        slaveId: str = Field(description="从站 id", examples=["slave-abc123"])
+        area: str = Field(description=_AREA_DESC, examples=["holding"])
+        address: int = Field(description="协议地址（0 起）", examples=[10])
+        value: float = Field(0, description="新值（原始值：线圈/离散 0/1，"
+                                            "寄存器 0~65535，小数位缩放不算在这里）",
+                             examples=[250])
 
     class PauseRequest(BaseModel):
-        running: bool = True
-        slaveId: Optional[str] = None
+        running: bool = Field(True, description="true 继续模拟 / false 暂停模拟"
+                                                "（暂停仍监听应答，数值不变）")
+        slaveId: Optional[str] = Field(
+            None, description="给了只暂停/继续该从站，不给则全部从站")
 
     class MasterConnectionRequest(BaseModel):
-        conn: dict[str, Any]
-        action: str = "connect"
+        conn: dict[str, Any] = Field(description=_CONN_DESC,
+                                     examples=[_CONN_EXAMPLE])
+        action: str = Field("connect",
+                            description="connect 连接 / disconnect 断开"
+                                        "（断开后自动重连也停）",
+                            examples=["connect", "disconnect"])
 
     class MasterRequest(BaseModel):
-        conn: dict[str, Any]
-        fc: int = 3
-        address: int = 0
-        value: Any = ""
+        conn: dict[str, Any] = Field(description=_CONN_DESC,
+                                     examples=[_CONN_EXAMPLE])
+        fc: int = Field(3, description="功能码：1 读线圈/2 读离散/3 读保持/"
+                                       "4 读输入/5 写单线圈/6 写单寄存器/"
+                                       "15 写多线圈/16 写多寄存器", examples=[3])
+        address: int = Field(0, description="协议地址（0 起，0~65535）",
+                             examples=[0])
+        value: Any = Field("", description="读类填读取数量；写类填要写的值"
+                                           "（多写逗号分隔，如 1,2,3）",
+                           examples=["10"])
 
     class MasterTestRequest(BaseModel):
-        conn: dict[str, Any]
+        conn: dict[str, Any] = Field(description=_CONN_DESC,
+                                     examples=[_CONN_EXAMPLE])
 
     class SlaveTestRequest(BaseModel):
-        port: int
-        existing_id: Optional[str] = None
+        port: int = Field(description="要测试的监听端口（1~65535）",
+                          examples=[502])
+        existing_id: Optional[str] = Field(
+            None, description="编辑已有从站时带上，自己占的端口不算冲突")
 
     class MasterScanRequest(BaseModel):
-        conn: dict[str, Any]
-        area: str
-        start: int = 0
-        count: int = 10
-        poll: bool = False
+        conn: dict[str, Any] = Field(description=_CONN_DESC + "；unitId 是扫描站号",
+                                     examples=[_CONN_EXAMPLE])
+        area: str = Field(description=_AREA_DESC, examples=["holding"])
+        start: int = Field(0, description="扫描起始协议地址（0 起）", examples=[0])
+        count: int = Field(10, description="扫描数量（寄存器最多 125，位最多 2000）",
+                           examples=[10])
+        poll: bool = Field(False, description="是否轮询扫描（前端定时扫时 true；"
+                                              "手动扫描 false）")
         # 带 masterId 的手动扫描：读到的地址保存为该主站的点位写进
         # 配置文件（刷新/重启不丢）；不带则只是临时读一段看值。
-        masterId: Optional[str] = None
+        masterId: Optional[str] = Field(
+            None, description="主站设备 id。带上且 poll=false 时扫描点位落盘"
+                              "保存进配置文件；不带只是临时读一段看值")
 
     class MasterReadPointsRequest(BaseModel):
-        conn: dict[str, Any]
-        area: str
-        addresses: list[int] = []
-        points: list[dict[str, Any]] = []  # [{unitId, address}]，点位带站号
-        poll: bool = False
-        intervalMs: float = 0  # 指令发送间隔 ms：发送完一条指令等待该时间才发送下一条
-        intervalSec: float = 0  # 旧版秒字段兼容（前端已改 intervalMs）
+        conn: dict[str, Any] = Field(description=_CONN_DESC,
+                                     examples=[_CONN_EXAMPLE])
+        area: str = Field(description=_AREA_DESC, examples=["holding"])
+        addresses: list[int] = Field(
+            [], description="旧写法：地址数组，站号用 conn.unitId", examples=[[10, 11]])
+        points: list[dict[str, Any]] = Field(
+            [], description="点位列表 [{unitId, address}]，点位带站号（推荐写法）",
+            examples=[[{"unitId": 1, "address": 10}, {"unitId": 2, "address": 10}]])
+        poll: bool = Field(False, description="是否轮询读（日志口径区分手动/轮询）")
+        intervalMs: float = Field(
+            0, description="指令发送间隔 ms：发送完一条指令等待该毫秒才发送下一条"
+                           "（分段/多站号之间），0=不等待。注意点位采集间隔是 s，"
+                           "最小 0.1、0=只采集一次，由前端调度不在这个接口",
+            examples=[100])
+        intervalSec: float = Field(0, description="旧版秒字段兼容（前端已改 intervalMs）")
 
     class MasterWriteRequest(BaseModel):
-        conn: dict[str, Any]
-        area: str
-        address: int
-        value: float = 0
+        conn: dict[str, Any] = Field(description=_CONN_DESC + "；unitId 是目标站号",
+                                     examples=[_CONN_EXAMPLE])
+        area: str = Field(description="区：只能 coil 线圈 / holding 保持寄存器"
+                                      "（离散/输入只读不能写）", examples=["holding"])
+        address: int = Field(description="协议地址（0 起）", examples=[10])
+        value: float = Field(0, description="要写的原始值（线圈 0/1，寄存器 "
+                                            "0~65535；小数位缩放由界面换算）",
+                             examples=[265])
 
     def fail(e, status=400):
         return JSONResponse({"error": str(e)}, status_code=status)
@@ -232,26 +326,26 @@ def create_app(manager):
     def favicon():
         return Response(status_code=204)
 
-    @app.get("/api/state", summary="当前配置、实时数值和运行状态")
+    @app.get("/api/state", summary="当前配置、实时数值和运行状态", tags=['系统/状态', '运行数据'], description=API_DESC['state'])
     def api_state():
         return manager.state()
 
-    @app.get("/api/config.yaml", summary="备份：导出全部设备整份配置 YAML")
+    @app.get("/api/config.yaml", summary="备份：导出全部设备整份配置 YAML", tags=['导入导出'], description=API_DESC['config_yaml'])
     def api_config_yaml():
         return PlainTextResponse(
             config_to_yaml(manager.config),
             media_type="text/yaml; charset=utf-8",
             headers=_attachment("modbus-backup-%s.yaml" % _stamp()))
 
-    @app.get("/api/masters.yaml", summary="导出主站连接 YAML（含扫描/指令发送间隔/点位设置）")
+    @app.get("/api/masters.yaml", summary="导出主站连接 YAML（含扫描/指令发送间隔/点位设置）", tags=['导入导出'], description=API_DESC['masters_yaml_get'])
     def api_masters_yaml_export():
         return PlainTextResponse(
             masters_to_yaml(manager.config["masters"]),
             media_type="text/yaml; charset=utf-8",
             headers=_attachment("modbus-masters-%s.yaml" % _stamp()))
 
-    @app.get("/api/slaves/{slave_id}.yaml", summary="导出单设备（包含点位）YAML")
-    def api_slave_yaml_export(slave_id: str):
+    @app.get("/api/slaves/{slave_id}.yaml", summary="导出单设备（包含点位）YAML", tags=['导入导出'], description=API_DESC['slave_yaml_get'])
+    def api_slave_yaml_export(slave_id: str = Path(description="从站 id")):
         slave = next((s for s in manager.config["slaves"] if s["id"] == slave_id), None)
         if slave is None:
             return fail("从站不存在", 404)
@@ -261,23 +355,29 @@ def create_app(manager):
             headers=_attachment("modbus-device-%s-%s.yaml"
                                 % (_safe_file_part(slave["name"]), _stamp())))
 
-    @app.get("/api/slave-template", summary="添加从站的 YAML 模板")
-    def api_slave_template(unit_id: int = Query(1, ge=1, le=247),
-                           port: int = Query(502, ge=1, le=65535)):
+    @app.get("/api/slave-template", summary="添加从站的 YAML 模板", tags=['模板'], description=API_DESC['slave_template'])
+    def api_slave_template(
+            unit_id: int = Query(1, ge=1, le=247, description="预填站号（1~247）"),
+            port: int = Query(502, ge=1, le=65535, description="预填监听端口")):
         return {"yaml": slave_template_yaml(unit_id, port)}
 
-    @app.get("/api/device-template", summary="添加设备的 YAML 模板（type=slave|master）")
-    def api_device_template(type: str = Query("slave"),
-                            unit_id: int = Query(1, ge=1, le=247),
-                            port: int = Query(502, ge=1, le=65535)):
+    @app.get("/api/device-template", summary="添加设备的 YAML 模板（type=slave|master）", tags=['模板'], description=API_DESC['device_template'])
+    def api_device_template(
+            type: str = Query("slave", description="设备类型：slave 从站 / master 主站",
+                              examples=["slave", "master"]),
+            unit_id: int = Query(1, ge=1, le=247, description="预填站号（从站用）"),
+            port: int = Query(502, ge=1, le=65535, description="预填端口")):
         if type == "master":
             return {"yaml": master_template_yaml(port)}
         if type != "slave":
             raise ValueError("type 只能是 slave（从站）或 master（主站）")
         return {"yaml": slave_template_yaml(unit_id, port)}
 
-    @app.get("/api/devices/{device_type}/{device_id}.yaml", summary="导出单设备（包含点位）YAML（主站/从站）")
-    def api_device_yaml_export(device_type: str, device_id: str):
+    @app.get("/api/devices/{device_type}/{device_id}.yaml", summary="导出单设备（包含点位）YAML（主站/从站）", tags=['导入导出'], description=API_DESC['device_yaml_get'])
+    def api_device_yaml_export(
+            device_type: str = Path(description="设备类型：slave 从站 / master 主站",
+                                    examples=["slave", "master"]),
+            device_id: str = Path(description="设备 id（从 GET /api/state 的 config 里取）")):
         if device_type == "slave":
             slave = next((s for s in manager.config["slaves"] if s["id"] == device_id), None)
             if slave is None:
@@ -298,8 +398,12 @@ def create_app(manager):
         return fail("设备类型只能是 slave 或 master", 404)
 
     @app.get("/api/masters/{master_id}/points.yaml",
-             summary="导出点位：一台主站设备一个区的点位 YAML")
-    def api_master_points_yaml_export(master_id: str, area: str = Query("holding")):
+             summary="导出点位：一台主站设备一个区的点位 YAML", tags=['导入导出'], description=API_DESC['master_points_get'])
+    def api_master_points_yaml_export(
+            master_id: str = Path(description="主站设备 id"),
+            area: str = Query("holding", description="区：coil 线圈 / discrete 离散输入 / "
+                                                     "holding 保持寄存器 / input 输入寄存器",
+                              examples=["holding"])):
         if area not in AREAS:
             return fail("area 只能是 coil / discrete / holding / input")
         master = next((m for m in manager.config["masters"] if m["id"] == master_id), None)
@@ -313,8 +417,10 @@ def create_app(manager):
                                    AREA_LABEL[area], _stamp())))
 
     @app.post("/api/masters/{master_id}/points-yaml",
-              summary="导入点位到一台主站设备（文件涉及的区以导入为准替换，其他区不动）")
-    def api_master_points_yaml_import(master_id: str, req: MasterPointsYamlRequest):
+              summary="导入点位到一台主站设备（文件涉及的区以导入为准替换，其他区不动）", tags=['导入导出'], description=API_DESC['master_points_post'])
+    def api_master_points_yaml_import(
+            master_id: str = Path(description="主站设备 id"),
+            req: MasterPointsYamlRequest = Body(...)):
         if req.area not in AREAS:
             raise ValueError("area 只能是 coil / discrete / holding / input。")
         # 先整文件严格解析校验，非法直接报错、不写配置
@@ -357,8 +463,12 @@ def create_app(manager):
                     "areaCounts": area_counts, "summary": summary}
 
     @app.get("/api/slaves/{slave_id}/points.yaml",
-             summary="导出点位：一台从站一个区的点位 YAML")
-    def api_slave_points_yaml_export(slave_id: str, area: str = Query("holding")):
+             summary="导出点位：一台从站一个区的点位 YAML", tags=['导入导出'], description=API_DESC['slave_points_get'])
+    def api_slave_points_yaml_export(
+            slave_id: str = Path(description="从站 id"),
+            area: str = Query("holding", description="区：coil 线圈 / discrete 离散输入 / "
+                                                     "holding 保持寄存器 / input 输入寄存器",
+                              examples=["holding"])):
         if area not in AREAS:
             return fail("area 只能是 coil / discrete / holding / input")
         slave = next((x for x in manager.config["slaves"] if x["id"] == slave_id), None)
@@ -372,8 +482,10 @@ def create_app(manager):
                                    AREA_LABEL[area], _stamp())))
 
     @app.post("/api/slaves/{slave_id}/points-yaml",
-              summary="导入点位到一台从站（文件涉及的区以导入为准替换，其他区不动）")
-    def api_slave_points_yaml_import(slave_id: str, req: SlavePointsYamlRequest):
+              summary="导入点位到一台从站（文件涉及的区以导入为准替换，其他区不动）", tags=['导入导出'], description=API_DESC['slave_points_post'])
+    def api_slave_points_yaml_import(
+            slave_id: str = Path(description="从站 id"),
+            req: SlavePointsYamlRequest = Body(...)):
         if req.area not in AREAS:
             raise ValueError("area 只能是 coil / discrete / holding / input。")
         # 先整文件严格解析校验，非法直接报错、不写配置（前端保留粘贴文本）
@@ -430,12 +542,12 @@ def create_app(manager):
                     "areaCounts": area_counts, "summary": summary}
 
     @app.get("/api/slave-templates",
-             summary="新增从站可选的点位模板（项目根 templates/ 目录）")
+             summary="新增从站可选的点位模板（项目根 templates/ 目录）", tags=['模板'], description=API_DESC['slave_templates'])
     def api_slave_templates():
         return {"templates": list_slave_templates()}
 
     @app.post("/api/slaves/from-template",
-              summary="新建从站并套用点位模板（template 为空则空点位）")
+              summary="新建从站并套用点位模板（template 为空则空点位）", tags=['模板', '设备管理'], description=API_DESC['slave_from_template'])
     def api_slave_from_template(req: SlaveFromTemplateRequest):
         entries, template_counts = [], {}
         if req.template:
@@ -492,12 +604,13 @@ def create_app(manager):
                     "slaveId": slave["id"], "pointCounts": counts,
                     "summary": summary, "template": req.template}
 
-    @app.get("/api/logs", summary="增量拉取日志（带 slaveId/masterId 和时间戳）")
-    def api_logs(since: int = 0):
+    @app.get("/api/logs", summary="增量拉取日志（带 slaveId/masterId 和时间戳）", tags=['日志'], description=API_DESC['logs_get'])
+    def api_logs(since: int = Query(0, description="上次拿到的最后一条日志 id，"
+                                                    "只返回比它新的；0 返回最近一批")):
         return logs_module.LOGGER.since(since)
 
     @app.get("/api/events", summary="SSE 推送：状态变化和日志实时推送（前端不再轮询）",
-             include_in_schema=False)
+             tags=['实时推送（SSE）'], description=API_DESC['events'])
     def api_events():
         import hashlib
         import queue as queue_module
@@ -547,8 +660,10 @@ def create_app(manager):
                         headers={"Cache-Control": "no-cache",
                                  "X-Accel-Buffering": "no"})
 
-    @app.get("/api/logs/export", summary="导出日志文本（可按从站/连接过滤，带 Δ 时间差）")
-    def api_logs_export(slave_id: str = "", master_id: str = ""):
+    @app.get("/api/logs/export", summary="导出日志文本（可按从站/连接过滤，带 Δ 时间差）", tags=['日志'], description=API_DESC['logs_export'])
+    def api_logs_export(
+            slave_id: str = Query("", description="只导该从站的日志，不填导全部"),
+            master_id: str = Query("", description="只导该主站的日志，不填导全部")):
         port = None
         if slave_id:
             slave = next((s for s in manager.config["slaves"] if s["id"] == slave_id), None)
@@ -559,19 +674,19 @@ def create_app(manager):
             media_type="text/plain; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="modbus_log.txt"'})
 
-    @app.post("/api/config", summary="保存整份配置（立即生效并写 YAML 文件）")
+    @app.post("/api/config", summary="保存整份配置（立即生效并写 YAML 文件）", tags=['设备管理', '点位管理'], description=API_DESC['config_post'])
     def api_save_config(req: ConfigRequest):
         cfg, warnings = manager.apply_config(req.config, quiet=req.quiet)
         return {"ok": True, "config": cfg, "warnings": warnings,
                 "configRev": manager.config_rev}
 
-    @app.post("/api/reset", summary="恢复程序内嵌的示例配置")
+    @app.post("/api/reset", summary="恢复程序内嵌的示例配置", tags=['系统/状态'], description=API_DESC['reset'])
     def api_reset():
         cfg, warnings = manager.apply_config(json.loads(json.dumps(EMBEDDED_CONFIG)))
         log("config", "已恢复示例配置")
         return {"ok": True, "config": cfg, "warnings": warnings}
 
-    @app.post("/api/import", summary="恢复：导入备份整份配置（YAML/JSON/CSV，替换当前配置）")
+    @app.post("/api/import", summary="恢复：导入备份整份配置（YAML/JSON/CSV，替换当前配置）", tags=['导入导出'], description=API_DESC['import_backup'])
     def api_import(req: ImportRequest):
         cfg = parse_import_text(req.text)
         cfg, warnings = manager.apply_config(cfg)
@@ -579,7 +694,7 @@ def create_app(manager):
             % (len(cfg["slaves"]), len(cfg["points"]), len(cfg["masters"])))
         return {"ok": True, "config": cfg, "warnings": warnings}
 
-    @app.post("/api/slave-yaml", summary="导入单设备（包含点位）：添加/编辑单个从站")
+    @app.post("/api/slave-yaml", summary="导入单设备（包含点位）：添加/编辑单个从站", tags=['导入导出', '设备管理'], description=API_DESC['slave_yaml_post'])
     def api_slave_yaml(req: SlaveYamlRequest):
         slave, points = parse_slave_yaml(req.yaml)
         with manager.lock:
@@ -628,7 +743,7 @@ def create_app(manager):
                     "deleted": deleted, "summary": summary}
 
 
-    @app.post("/api/device-yaml", summary="导入单设备（包含点位）：添加/编辑单个设备（type=slave|master）")
+    @app.post("/api/device-yaml", summary="导入单设备（包含点位）：添加/编辑单个设备（type=slave|master）", tags=['导入导出', '设备管理'], description=API_DESC['device_yaml_post'])
     def api_device_yaml(req: DeviceYamlRequest):
         if req.type == "slave":
             result = api_slave_yaml(SlaveYamlRequest(yaml=req.yaml, existing_id=req.existing_id))
@@ -675,7 +790,7 @@ def create_app(manager):
                     "masterId": master["id"], "pointCounts": counts,
                     "deleted": deleted, "summary": summary}
 
-    @app.post("/api/masters-yaml", summary="导入主站连接 YAML（追加或替换）")
+    @app.post("/api/masters-yaml", summary="导入主站连接 YAML（追加或替换）", tags=['导入导出'], description=API_DESC['masters_yaml_post'])
     def api_masters_yaml(req: MastersYamlRequest):
         imported = parse_masters_yaml(req.yaml)
         with manager.lock:
@@ -697,11 +812,11 @@ def create_app(manager):
                 master_id=imported[0]["id"] if imported else None)
             return {"ok": True, "config": cfg, "warnings": warnings}
 
-    @app.post("/api/set", summary="本地网页改值")
+    @app.post("/api/set", summary="本地网页改值", tags=['点位管理', '从站模拟'], description=API_DESC['set_value'])
     def api_set(req: SetValueRequest):
         return {"ok": True, "value": manager.set_value(req.slaveId, req.area, req.address, req.value)}
 
-    @app.post("/api/pause", summary="暂停/继续模拟（带 slaveId 只暂停该从站）")
+    @app.post("/api/pause", summary="暂停/继续模拟（带 slaveId 只暂停该从站）", tags=['从站模拟'], description=API_DESC['pause'])
     def api_pause(req: PauseRequest):
         if req.slaveId:
             slave = manager.slaves.get(req.slaveId)
@@ -721,35 +836,35 @@ def create_app(manager):
         return {"ok": True, "running": manager.running,
                 "pausedSlaves": sorted(manager.paused_slaves)}
 
-    @app.post("/api/master/connection", summary="主站长连接手动断开/连接")
+    @app.post("/api/master/connection", summary="主站长连接手动断开/连接", tags=['主站调试'], description=API_DESC['master_connection'])
     def api_master_connection(req: MasterConnectionRequest):
         return master_connection(req.conn, req.action)
 
-    @app.post("/api/reset-values", summary="数值重置为点位初始值")
+    @app.post("/api/reset-values", summary="数值重置为点位初始值", tags=['点位管理', '从站模拟'], description=API_DESC['reset_values'])
     def api_reset_values():
         manager.reset_values()
         return {"ok": True}
 
-    @app.post("/api/logs/clear", summary="清空网页日志（日志文件历史保留）")
+    @app.post("/api/logs/clear", summary="清空网页日志（日志文件历史保留）", tags=['日志'], description=API_DESC['logs_clear'])
     def api_logs_clear():
         last_id = logs_module.LOGGER.clear()
         log("system", "日志已清空（日志文件历史保留）")
         return {"ok": True, "lastId": last_id}
 
-    @app.post("/api/master", summary="主站调试：发送一帧任意功能码")
+    @app.post("/api/master", summary="主站调试：发送一帧任意功能码", tags=['主站调试'], description=API_DESC['master_exchange'])
     def api_master(req: MasterRequest):
         return master_exchange(req.conn, req.fc, req.address, req.value)
 
-    @app.post("/api/slave-test", summary="添加/编辑从站时测试监听端口是否可用")
+    @app.post("/api/slave-test", summary="添加/编辑从站时测试监听端口是否可用", tags=['从站模拟'], description=API_DESC['slave_test'])
     def api_slave_test(req: SlaveTestRequest):
         return manager.test_slave_port(req.port, req.existing_id)
 
-    @app.post("/api/master-test", summary="主站调试：测试连接")
+    @app.post("/api/master-test", summary="主站调试：测试连接", tags=['主站调试'], description=API_DESC['master_test'])
     def api_master_test(req: MasterTestRequest):
         return master_test(req.conn)
 
     @app.post("/api/master/scan",
-              summary="主站调试：扫描一个区域（带 masterId 时扫描点位保存进配置文件）")
+              summary="主站调试：扫描一个区域（带 masterId 时扫描点位保存进配置文件）", tags=['主站调试'], description=API_DESC['master_scan'])
     def api_master_scan(req: MasterScanRequest):
         result = master_scan(req.conn, req.area, req.start, req.count, poll=req.poll)
         result["addedPoints"] = 0
@@ -805,11 +920,11 @@ def create_app(manager):
         return result
 
     @app.post("/api/master/read-points",
-              summary="主站调试：一次读多个点位（同间隔同 Unit 合并，points 带站号）")
+              summary="主站调试：一次读多个点位（同间隔同 Unit 合并，points 带站号）", tags=['主站调试'], description=API_DESC['master_read_points'])
     def api_master_read_points(req: MasterReadPointsRequest):
         return master_read_points(req.conn, req.area, req.addresses, poll=req.poll, points=req.points, interval_sec=(req.intervalMs / 1000.0 if req.intervalMs else req.intervalSec))
 
-    @app.post("/api/master/write", summary="主站调试：写线圈/保持寄存器")
+    @app.post("/api/master/write", summary="主站调试：写线圈/保持寄存器", tags=['主站调试'], description=API_DESC['master_write'])
     def api_master_write(req: MasterWriteRequest):
         return master_write(req.conn, req.area, req.address, req.value)
 

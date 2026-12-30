@@ -3,7 +3,7 @@
 一个本地运行的 Modbus 调试工具：既当从站模拟器，又当主站调试客户端。
 网页和接口全部由 **FastAPI** 提供（接口文档在 `/docs`），配置用 **YAML** 保存。
 
-当前版本：2026-12-30-interval1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
+当前版本：2026-12-30-apidocs1（网页顶部和页脚都会显示版本号；每次修改程序递增版本号，单一来源是 `app/__init__.py` 的 `PROGRAM_VERSION`）
 
 ## 安装与运行
 
@@ -46,6 +46,7 @@ modbus-debug-tool/
 │   ├── __init__.py         # 程序版本号
 │   ├── main.py             # 启动：参数解析、从站 + 网页拉起
 │   ├── web.py              # FastAPI 路由与接口（含设备 YAML 接口）
+│   ├── api_docs.py         # /docs 分类与接口详细注释（OpenAPI 元数据）
 │   ├── constants.py        # 四区、功能码等共享常量
 │   ├── default_config.py   # 首次运行的示例配置
 │   ├── logs.py             # 日志：内存缓冲 + 日志文件、按设备过滤、时间差
@@ -300,7 +301,24 @@ device:
 
 ## 接口（FastAPI）
 
-启动后打开 http://localhost:8080/docs 看全部接口，主要有：
+启动后打开 http://localhost:8080/docs 看全部接口（Swagger UI，可直接在页面上
+试调用）；http://localhost:8080/redoc 是同一份文档的阅读版，
+http://localhost:8080/openapi.json 是机器可读的 OpenAPI 描述。
+每个接口都有中文分类、详细说明、参数含义和示例，分类一览：
+
+- **系统/状态**：整体状态、恢复示例配置
+- **设备管理**：主站/从站增删改查（整份配置保存、YAML 添加/编辑单个设备）
+- **点位管理**：点位增删改/清空（随配置保存或点位导入）、直接改值、重置数值
+- **导入导出**：备份/恢复（全部设备）、单设备（包含点位）、点位（一个区），
+  三种靠 `export_kind` 区分，选错入口会报错
+- **主站调试**：测试连接、连接/断开、扫描、批量读点位、写入、任意功能码
+- **从站模拟**：暂停/继续模拟、测试监听端口
+- **日志**：增量拉取、导出、清空
+- **运行数据**：在线状态、上线时间、收发数据量等（在 `GET /api/state` 里）
+- **模板**：添加设备 YAML 模板、`templates/` 点位模板
+- **实时推送（SSE）**：状态和日志实时推送
+
+主要有：
 
 - `GET /api/state` 当前配置、实时数值、每点位修改/读取时间（`times` 从站、`masterTimes` 主站）和主站长连接状态（`masterConns`）、从站在线连接（`slaveConns`：对方 IP:端口/连接时间/时长/协议）
 - `GET /api/device-template?type=slave|master` 添加设备的 YAML 模板
