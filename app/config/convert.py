@@ -30,9 +30,65 @@ def point_to_yaml(p):
     return out
 
 
-def slave_to_yaml(slave, points):
-    own = [p for p in points if p["slaveId"] == slave["id"]]
-    own.sort(key=lambda p: (AREAS.index(p["area"]), p["address"]))
+def slave_all_points(slave, points):
+    """从站全部点位：四区数量范围内的每个地址 + 范围外已定义点位。
+
+    界面卡片就是这样构成的（范围内未定义的地址也是一张卡片），
+    导出必须和卡片一致，不能只导出已定义的那几个。
+    """
+    defined = {(p["area"], p["address"]): p for p in points
+               if p["slaveId"] == slave["id"]}
+    out = []
+    for area in AREAS:
+        addrs = set(range(slave[COUNT_KEY[area]]))
+        addrs.update(addr for (a, addr) in defined if a == area)
+        for addr in sorted(addrs):
+            p = defined.get((area, addr))
+            out.append(p if p is not None else {
+                "area": area, "address": addr, "name": "", "value": 0,
+                "writable": True,
+                "behavior": {"kind": "static", "intervalSec": 5, "step": 1,
+                             "min": 0, "max": 100}})
+    return out
+
+
+def master_all_points(master, area=None):
+    """主站全部点位设置：每区扫描范围内的每个地址 + 范围外已设置点位。
+
+    界面卡片就是这样构成的（扫描范围内没单独设置的地址也是一张卡片），
+    导出必须和卡片一致，不能只导出 watch 里已设置的那几个——
+    否则看起来像只导出了当前区、且点位不全。
+    area 不为 None 时只返回该区（本区点位导出）。
+    """
+    watch = {(w["area"], w["address"]): w for w in master.get("watch", [])}
+    out = []
+    for a in AREAS:
+        if area is not None and a != area:
+            continue
+        scan = master["scan"][a]
+        addrs = set(range(scan["start"], scan["start"] + scan["count"]))
+        addrs.update(addr for (wa, addr) in watch if wa == a)
+        for addr in sorted(addrs):
+            w = watch.get((a, addr))
+            out.append(w if w is not None else {
+                "area": a, "address": addr, "name": "", "pollIntervalMs": 0,
+                "decimals": 0, "unit": ""})
+    return out
+
+
+def _area_counts_text(items):
+    counts = {}
+    for it in items:
+        counts[it["area"]] = counts.get(it["area"], 0) + 1
+    return "、".join("%s %d 个" % (AREA_LABEL[a], counts.get(a, 0)) for a in AREAS)
+
+
+def slave_to_yaml(slave, points, expand_points=False):
+    # expand_points=True 只用于导出（全部点位）；持久化配置保持只存已定义点位，
+    # 否则 counts 很大时配置文件会被未定义地址撑爆。
+    own = (slave_all_points(slave, points) if expand_points
+           else [p for p in points if p["slaveId"] == slave["id"]])
+    own = sorted(own, key=lambda p: (AREAS.index(p["area"]), p["address"]))
     return {
         "type": "slave",
         "id": slave["id"],
@@ -46,7 +102,9 @@ def slave_to_yaml(slave, points):
     }
 
 
-def master_to_yaml(m):
+def master_to_yaml(m, expand_points=False):
+    # expand_points=True 只用于导出（四区全部点位）；持久化配置保持只存
+    # watch 已设置点位，否则扫描范围内的默认点位会撑爆配置文件。
     timeout = m.get("timeoutSec", 3)
     if float(timeout).is_integer():
         timeout = int(timeout)
@@ -65,15 +123,20 @@ def master_to_yaml(m):
         "watch": [{"area": w["area"], "address": w["address"], "name": w.get("name", ""),
                    "poll_interval_ms": w.get("pollIntervalMs", 0),
                    "decimals": w.get("decimals", 0),
-                   "unit": w.get("unit", "")} for w in m.get("watch", [])],
+                   "unit": w.get("unit", "")}
+                  for w in (master_all_points(m) if expand_points
+                            else m.get("watch", []))],
     }
 
 
-def config_to_yaml(cfg):
+def config_to_yaml(cfg, expand_points=False):
+    # 导出全部设备时 expand_points=True（每台设备四区全部点位）；
+    # 写持久化配置文件时保持 False，只存已定义/已设置点位。
     doc = {
         "web_port": cfg["webPort"],
-        "slaves": [slave_to_yaml(s, cfg["points"]) for s in cfg["slaves"]],
-        "masters": [master_to_yaml(m) for m in cfg["masters"]],
+        "slaves": [slave_to_yaml(s, cfg["points"], expand_points)
+                   for s in cfg["slaves"]],
+        "masters": [master_to_yaml(m, expand_points) for m in cfg["masters"]],
         "ui": {"slave_id": cfg["ui"]["slaveId"], "master_id": cfg["ui"]["masterId"],
                "area": cfg["ui"]["area"]},
     }
@@ -81,16 +144,20 @@ def config_to_yaml(cfg):
 
 
 def device_to_yaml(slave, points):
-    header = ("# 设备导出：%s（Unit ID %d，端口 %d）\n"
-              "# 在「添加设备」里选从站，粘贴或导入这个文件，就能把这台设备加回来。\n"
-              % (slave["name"], slave["unitId"], slave["port"]))
-    return header + yaml_dump({"device": slave_to_yaml(slave, points)})
+    own = slave_all_points(slave, points)
+    header = ("# 设备导出：%s（Unit ID %d，端口 %d），含全部四个区的全部点位（%s）\n"
+              "# 在「添加设备」里选从站，粘贴或导入这个文件，就能把这台设备加回来；\n"
+              "# 导入到已有设备时点位以导入文件为准，文件里没有的点位会被删除。\n"
+              % (slave["name"], slave["unitId"], slave["port"],
+                 _area_counts_text(own)))
+    return header + yaml_dump({"device": slave_to_yaml(slave, points, True)})
 
 
 def masters_to_yaml(masters):
     header = ("# 主站调试连接导出（YAML）：含扫描范围、轮询间隔和点位设置\n"
               "# poll_interval_ms: 开始轮询间隔（毫秒，默认 0）；点位 poll_interval_ms 没设/为 0 时按它，两者都为 0 该点位不轮询\n")
-    return header + yaml_dump({"masters": [master_to_yaml(m) for m in masters]})
+    return header + yaml_dump({"masters": [master_to_yaml(m, True)
+                                            for m in masters]})
 
 
 def _behavior_from_yaml(v):
@@ -148,6 +215,13 @@ def _slave_from_yaml(raw):
             converted = _point_from_yaml(p, slave_id)
             if converted:
                 points.append(converted)
+                # counts 扩到范围外已定义点位，否则 sanitize 会把该点位丢掉
+                addr = converted["address"]
+                if isinstance(addr, (int, float)) and int(addr) == addr \
+                        and 0 <= addr <= 65535:
+                    ck = COUNT_KEY[converted["area"]]
+                    if slave[ck] <= int(addr):
+                        slave[ck] = int(addr) + 1
     return slave, points
 
 
@@ -375,11 +449,18 @@ def parse_import_text(text):
 
 
 def master_device_to_yaml(master):
-    """单个主站设备导出 YAML（添加设备选主站时可粘贴/导入回来）。"""
-    header = ("# 主站设备导出：%s（%s:%d，Unit ID %d）\n"
-              "# 在「添加设备」里选主站，粘贴或导入这个文件，就能把这台设备加回来。\n"
-              % (master["name"], master["host"], master["port"], master["unitId"]))
-    return header + yaml_dump({"device": master_to_yaml(master)})
+    """单个主站设备导出 YAML（添加设备选主站时可粘贴/导入回来）。
+
+    watch 含全部四个区的全部点位（每区扫描范围内每个地址 + 范围外
+    已设置点位），与当前选中的区无关。
+    """
+    own = master_all_points(master)
+    header = ("# 主站设备导出：%s（%s:%d，Unit ID %d），含全部四个区的全部点位（%s）\n"
+              "# 在「添加设备」里选主站，粘贴或导入这个文件，就能把这台设备加回来；\n"
+              "# 导入到已有设备时点位以导入文件为准，文件里没有的区/点位会被删除。\n"
+              % (master["name"], master["host"], master["port"], master["unitId"],
+                 _area_counts_text(own)))
+    return header + yaml_dump({"device": master_to_yaml(master, True)})
 
 
 def parse_master_yaml(text):
@@ -409,23 +490,51 @@ def parse_master_yaml(text):
         raise ValueError("unit_id（要连接的站号）要在 0~247。")
     if m.get("protocol", "tcp") not in ("tcp", "rtu"):
         raise ValueError("protocol 只能是 tcp（标准 Modbus TCP）或 rtu（TCP 转 RTU）。")
+    # 点位整文件校验：替换导入前先全部验完，非法不写配置、不静默丢点位
+    watch_raw = m.get("watch")
+    if watch_raw is not None and not isinstance(watch_raw, list):
+        raise ValueError("watch 应该是点位列表。")
+    seen = set()
+    for idx, w in enumerate(watch_raw or [], 1):
+        if not isinstance(w, dict):
+            raise ValueError("watch 第 %d 条点位不是对象。" % idx)
+        area = _area_from_raw(_pick(w, "area", "区"), None)
+        if not area:
+            raise ValueError("watch 第 %d 条点位没写 area（coil/discrete/holding/input）。" % idx)
+        address_raw = _pick(w, "address", "addr", "地址")
+        if address_raw is None:
+            raise ValueError("watch 第 %d 条点位缺 address（地址）。" % idx)
+        address = _strict_int(address_raw, "watch 第 %d 条点位 address" % idx,
+                              0, 65535)
+        if (area, address) in seen:
+            raise ValueError("点位重复：%s 地址 %d 写了两次。"
+                             % (AREA_LABEL[area], address))
+        seen.add((area, address))
+        poll_raw = _pick(w, "poll_interval_ms", "pollIntervalMs")
+        if poll_raw is not None:
+            _strict_int(poll_raw, "watch 第 %d 条点位 poll_interval_ms" % idx,
+                        0, 3600000)
+        dec_raw = _pick(w, "decimals", "decimal_places", "小数点")
+        if dec_raw is not None:
+            _strict_int(dec_raw, "watch 第 %d 条点位 decimals" % idx, 0, 6)
     return sanitize_master(_master_from_yaml(m), set())
 
 
 def master_area_points_to_yaml(master, area):
-    """只导出一台主站设备、一个区的点位设置（watch 中该 area 的条目）。
+    """只导出一台主站设备、一个区的全部点位（扫描范围 + 范围外已设置）。
 
-    导入导出层级：顶部=全部设备，设备详情=本设备（含全部点位），
-    主站调试=当前主站当前选中区的点位设置。
+    导入导出层级：顶部=全部设备，设备详情=本设备（含四区全部点位），
+    主站调试=当前主站当前选中区的全部点位。
     """
     if area not in AREAS:
         raise ValueError("area 只能是 coil / discrete / holding / input。")
-    own = [w for w in master.get("watch", []) if w.get("area") == area]
-    own.sort(key=lambda w: w["address"])
+    # 本区全部点位：扫描范围内每个地址 + 范围外已设置点位，和卡片一致
+    own = master_all_points(master, area)
     header = (
-        "# 主站本区点位导出：设备「%s」（%s:%d，Unit ID %d），%s区（area: %s），共 %d 个点位设置\n"
-        "# 只含这个区的点位设置，不含设备连接参数、扫描范围和其他区的点位。\n"
-        "# 导入：在主站调试点「导入点位 YAML」，导入到当前主站设备；同区同地址覆盖，其他区点位不动。\n"
+        "# 主站本区点位导出：设备「%s」（%s:%d，Unit ID %d），%s区（area: %s），共 %d 个点位\n"
+        "# 只含这个区的全部点位，不含设备连接参数、扫描范围和其他区的点位。\n"
+        "# 导入：在主站调试点「导入点位 YAML」，导入到当前主站设备；这个区的点位\n"
+        "# 以导入文件为准（先删现有本区点位再导入），其他区点位不动。\n"
         "# poll_interval_ms 轮询间隔（0=按开始轮询间隔，都为 0 不轮询）；decimals 小数点位数；unit 单位\n"
         % (master["name"], master["host"], master["port"], master["unitId"],
            AREA_LABEL[area], area, len(own)))
@@ -459,7 +568,15 @@ def _area_from_raw(raw, default_area):
 
 
 def parse_master_points_yaml(text, default_area=None):
-    """主站本区点位 YAML -> 点位设置列表（内部 watch 字段，无 id）。
+    entries, _areas = parse_master_points_yaml_full(text, default_area)
+    return entries
+
+
+def parse_master_points_yaml_full(text, default_area=None):
+    """主站本区点位 YAML -> (点位设置列表, 文件涉及的区集合)。
+
+    区集合含顶层 area（即使 points 为空），导入替换时据此清空该区；
+    每条点位自带的 area 也计入。内部 watch 字段，无 id。
 
     容忍别名：points/watch、address/addr、poll_interval_ms/pollIntervalMs/
     interval_ms、decimals/decimal_places、中文区名等。每条点位可自带 area，
@@ -493,6 +610,7 @@ def parse_master_points_yaml(text, default_area=None):
                          "每条写 address / name / poll_interval_ms / decimals / unit。")
     top_area = _area_from_raw(doc_area, default_area)
     entries = []
+    areas = {top_area} if top_area else set()
     seen = set()
     for idx, raw in enumerate(items, 1):
         if not isinstance(raw, dict):
@@ -522,6 +640,7 @@ def parse_master_points_yaml(text, default_area=None):
         if area in BIT_AREAS:
             # 位区（线圈/离散输入）没有小数点和单位，和编辑弹窗一致
             decimals, unit = 0, ""
+        areas.add(area)
         entries.append({"area": area, "address": address, "name": name,
                         "pollIntervalMs": poll, "decimals": decimals, "unit": unit})
-    return entries
+    return entries, areas

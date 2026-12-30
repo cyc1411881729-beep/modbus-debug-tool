@@ -216,7 +216,7 @@ function renderSlaveCard() {
       connBadgeHtml(m) +
       '<span style="margin-left:auto" class="flexwrap">' +
       masterConnToggleHtml(m) +
-      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '" title="只导出这台主站设备，含它的全部点位设置">导出本设备 YAML（含点位）</button>' +
+      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '" title="只导出这台主站设备，含全部四个区的全部点位（与当前选中的区无关）">导出本设备 YAML（含点位）</button>' +
       '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>' +
       '<div class="area-grid">' + AREAS.map(function (a) {
         var range = m.scan[a];
@@ -240,7 +240,7 @@ function renderSlaveCard() {
     '<button type="button" class="' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "btn-primary" : "btn") +
     '" data-action="pause-slave">' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "▶ 继续模拟" : "⏸ 暂停模拟") + "</button>" +
     '<button type="button" class="btn" data-action="reset-values">重置数值</button>' +
-    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '" title="只导出这台从站设备，含它的全部点位">导出本设备 YAML（含点位）</button>' +
+    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '" title="只导出这台从站设备，含全部四个区的全部点位（与当前选中的区无关）">导出本设备 YAML（含点位）</button>' +
     '<button type="button" class="btn" data-action="edit-slave">编辑设备</button></span></div>';
   if (slave.port < 1024) {
     html += '<p class="warn-text">提示：' + slave.port + " 是特权端口，Linux/macOS 上运行可能要 sudo，或者把端口改成 1502 这类高端口（主站那边也要改一致）。</p>";
@@ -406,6 +406,29 @@ function watchAt(master, area, addr) {
   }
   return null;
 }
+// 导出点位数和卡片一致：主站=扫描范围内每个地址+范围外已设置点位，
+// 从站=四区数量范围内每个地址+范围外已定义点位（不是只数已设置/已定义的）
+function masterAreaPointCount(master, area) {
+  var range = master.scan[area];
+  var outside = master.watch.filter(function (w) {
+    return w.area === area && (w.address < range.start || w.address >= range.start + range.count);
+  }).length;
+  return range.count + outside;
+}
+function slaveAreaPointCount(slave, area) {
+  var count = areaCount(slave, area);
+  var outside = S.cfg.points.filter(function (pt) {
+    return pt.slaveId === slave.id && pt.area === area && pt.address >= count;
+  }).length;
+  return count + outside;
+}
+function devicePointCountsText(dtype, device) {
+  return AREAS.map(function (a) {
+    return AREA[a].label + " " +
+      (dtype === "master" ? masterAreaPointCount(device, a)
+                          : slaveAreaPointCount(device, a)) + " 个";
+  }).join("、");
+}
 function pointDecimals(w) { return w && w.decimals ? Math.max(0, Math.min(6, w.decimals)) : 0; }
 function fmtScaled(raw, w) {
   var d = pointDecimals(w);
@@ -564,8 +587,8 @@ function renderMaster() {
   var area = S.area;
   var exportBtn = $("btnExportMasterPoints");
   if (exportBtn) {
-    exportBtn.title = "只导出主站「" + master.name + "」" + AREA[area].label + "区的 " +
-      master.watch.filter(function (w) { return w.area === area; }).length + " 个点位设置";
+    exportBtn.title = "只导出主站「" + master.name + "」" + AREA[area].label + "区的全部 " +
+      masterAreaPointCount(master, area) + " 个点位";
   }
   var range = master.scan[area];
   var res = S.scanResults[area];
@@ -1194,8 +1217,9 @@ function renderDeviceEditor() {
     html += deviceFormHtml(ed);
   } else {
     html += '<p class="desc">直接改 YAML、粘贴导出的设备 YAML，或导入 .yaml 文件。' +
-      (isMaster ? "host/port/unit_id 是要连接的从站地址，scan 是四区扫描范围，watch 是点位设置。"
-                : "counts 是四区点位数量，points 可带点位一起导入。") + "</p>" +
+      (isMaster ? "host/port/unit_id 是要连接的从站地址，scan 是四区扫描范围，watch 是四区全部点位。"
+                : "counts 是四区点位数量，points 是四区全部点位。") +
+      (device ? "保存时点位以这里的 YAML 为准：文件里没有的区/点位会被删除。" : "") + "</p>" +
       '<div class="flexwrap" style="margin-top:8px">' +
       '<label class="btn" style="cursor:pointer">导入 YAML 文件' +
       '<input type="file" id="deviceYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的设备 YAML 文件" class="hidden"></label>' +
@@ -1343,7 +1367,8 @@ function renderImportMasterPoints() {
   var master = curMaster();
   var html = '<p class="desc">把点位 YAML 导入当前主站设备「' + esc(master.name) +
     "」。粘贴「导出本区点位 YAML」导出的内容，或选择 .yaml 文件；" +
-    "同区同地址覆盖，其他区的点位不动。当前选中区是" + AREA[S.area].label +
+    "这个区的点位以导入文件为准：先删除现有本区点位再导入，文件里没有的" +
+    "本区点位会被删掉，其他区的点位不动。当前选中区是" + AREA[S.area].label +
     "，YAML 里没写 area 的点位按这个区导入。</p>" +
     '<div class="flexwrap" style="margin-top:8px">' +
     '<label class="btn" style="cursor:pointer">选择 YAML 文件' +
@@ -1446,7 +1471,10 @@ document.addEventListener("click", function (ev) {
   } else if (action === "export-device") {
     var dtype = btn.getAttribute("data-type") || "slave";
     downloadUrl("/api/devices/" + dtype + "/" + encodeURIComponent(btn.getAttribute("data-id")) + ".yaml");
-    setNotice("已导出本设备 YAML（含点位）：这台" + (dtype === "master" ? "主站的全部点位设置" : "从站的全部点位") + "都在里面，在「添加设备」里选" + (dtype === "master" ? "主站" : "从站") + "导入就能加回来。");
+    var expDevice = dtype === "master" ? master : slave;
+    setNotice("已导出本设备 YAML（含点位）：这台设备全部四个区的全部点位都在里面（" +
+      (expDevice ? devicePointCountsText(dtype, expDevice) : "") +
+      "），与当前选中的区无关。在「添加设备」里选" + (dtype === "master" ? "主站" : "从站") + "导入就能加回来。");
   } else if (action === "select-area") {
     S.area = btn.getAttribute("data-area");
     S.rangeStart = 0;
@@ -1513,11 +1541,11 @@ document.addEventListener("click", function (ev) {
     openMasterEditor(master);
   } else if (action === "export-master-points") {
     if (!master) { setNotice("还没有主站设备，点「添加设备」选主站添加。"); return; }
-    var exportCount = master.watch.filter(function (w) { return w.area === S.area; }).length;
+    var exportCount = masterAreaPointCount(master, S.area);
     downloadUrl("/api/masters/" + encodeURIComponent(master.id) +
       "/points.yaml?area=" + encodeURIComponent(S.area));
     setNotice("已导出本区点位 YAML：主站「" + master.name + "」" + AREA[S.area].label +
-      "区共 " + exportCount + " 个点位设置（只含这个区，不含其他区和连接参数）。");
+      "区全部共 " + exportCount + " 个点位（只含这个区，不含其他区和连接参数）。");
   } else if (action === "import-master-points") {
     openImportMasterPoints();
   } else if (action === "add-master-point") {
@@ -1534,7 +1562,7 @@ document.addEventListener("click", function (ev) {
       applyServerConfig(data.config, data.warnings);
       closeEditor();
       setNotice("点位已导入主站「" + master.name + "」并保存：" + data.summary +
-        "（新增 " + data.added + " 个、覆盖同地址 " + data.overwritten + " 个，其他区不动）。");
+        "（以导入文件为准替换，删除旧点位 " + data.deleted + " 个，其他区不动）。");
       renderAll();
       pollLogs();
     }).catch(function (e) {
@@ -1704,7 +1732,9 @@ document.addEventListener("click", function (ev) {
           S.logScope = {kind: "slave", id: data.deviceId};
         }
         closeEditor();
-        setNotice((eds.device ? "设备已按 YAML 保存" : "已添加" + (data.deviceType === "master" ? "主站" : "从站") + "设备") + "，立即生效。");
+        setNotice((eds.device ? "设备已按 YAML 保存" : "已添加" + (data.deviceType === "master" ? "主站" : "从站") + "设备") +
+          "，点位以导入文件为准（" + (data.summary || "") + "，删除旧点位 " +
+          (data.deleted || 0) + " 个），立即生效。");
         renderAll();
         refreshState();
         pollLogs();

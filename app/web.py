@@ -6,7 +6,7 @@ from pathlib import Path
 from . import PROGRAM_VERSION
 from .config.convert import (config_to_yaml, device_to_yaml, master_area_points_to_yaml,
                              master_device_to_yaml, masters_to_yaml, parse_import_text,
-                             parse_master_points_yaml, parse_master_yaml,
+                             parse_master_points_yaml_full, parse_master_yaml,
                              parse_masters_yaml, parse_slave_yaml)
 from .constants import AREA_LABEL, AREAS
 from .config.yamlio import yaml_dump
@@ -161,6 +161,14 @@ def create_app(manager):
     def fail(e, status=400):
         return JSONResponse({"error": str(e)}, status_code=status)
 
+    def point_counts(items):
+        counts = {}
+        for it in items:
+            counts[it["area"]] = counts.get(it["area"], 0) + 1
+        summary = "、".join("%s %d 个" % (AREA_LABEL[a], counts.get(a, 0))
+                             for a in AREAS)
+        return counts, summary
+
     @app.exception_handler(ValueError)
     async def value_error_handler(_request, exc):
         return fail(exc)
@@ -187,10 +195,11 @@ def create_app(manager):
     def api_state():
         return manager.state()
 
-    @app.get("/api/config.yaml", summary="导出整份配置 YAML")
+    @app.get("/api/config.yaml", summary="导出整份配置 YAML（每台设备含四区全部点位）")
     def api_config_yaml():
         return PlainTextResponse(
-            config_to_yaml(manager.config), media_type="text/yaml; charset=utf-8",
+            config_to_yaml(manager.config, expand_points=True),
+            media_type="text/yaml; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="modbus_config.yaml"'})
 
     @app.get("/api/masters.yaml", summary="导出主站连接 YAML（含扫描/轮询/点位设置）")
@@ -263,43 +272,44 @@ def create_app(manager):
                      % (master["host"], area)})
 
     @app.post("/api/masters/{master_id}/points-yaml",
-              summary="导入点位 YAML 到一台主站设备（同区同地址覆盖，其他区不动）")
+              summary="导入点位 YAML 到一台主站设备（文件涉及的区以导入为准替换，其他区不动）")
     def api_master_points_yaml_import(master_id: str, req: MasterPointsYamlRequest):
         if req.area not in AREAS:
             raise ValueError("area 只能是 coil / discrete / holding / input。")
-        # 先严格解析校验，非法直接报错、不写配置
-        entries = parse_master_points_yaml(req.yaml, default_area=req.area)
+        # 先整文件严格解析校验，非法直接报错、不写配置
+        entries, areas = parse_master_points_yaml_full(req.yaml,
+                                                       default_area=req.area)
         with manager.lock:
             current = json.loads(json.dumps(manager.config))
             master = next((m for m in current["masters"] if m["id"] == master_id), None)
             if master is None:
                 raise ValueError("要导入点位的主站设备不存在了，刷新页面再试")
-            added, overwritten = 0, 0
+            # 替换语义：文件涉及的区先删现有全部点位，再以导入文件为准；
+            # 文件没涉及的区不动。本区导出文件只含当前区，所以只替换当前区。
+            old_in_areas = [w for w in master["watch"] if w["area"] in areas]
+            imported_keys = {(e["area"], e["address"]) for e in entries}
+            deleted = sum(1 for w in old_in_areas
+                          if (w["area"], w["address"]) not in imported_keys)
+            kept_ids = {(w["area"], w["address"]): w["id"] for w in old_in_areas}
+            master["watch"] = [w for w in master["watch"]
+                               if w["area"] not in areas] + [
+                dict(entry, id=kept_ids.get((entry["area"], entry["address"]))
+                     or "watch-" + "".join(
+                         random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
+                         for _ in range(8)))
+                for entry in entries]
+            cfg, warnings = manager.apply_config(current, quiet=True)
             area_counts = {}
             for entry in entries:
                 area_counts[entry["area"]] = area_counts.get(entry["area"], 0) + 1
-                existing = next((w for w in master["watch"]
-                                 if w["area"] == entry["area"]
-                                 and w["address"] == entry["address"]), None)
-                if existing is not None:
-                    existing.update(entry)  # 保留原 id，只覆盖设置
-                    overwritten += 1
-                else:
-                    master["watch"].append(dict(
-                        entry, id="watch-" + "".join(
-                            random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
-                            for _ in range(8))))
-                    added += 1
-            cfg, warnings = manager.apply_config(current, quiet=True)
-            summary = "、".join("%s %d 个" % (AREA_LABEL[a], area_counts[a])
-                                 for a in AREAS if a in area_counts) or "0 个"
-            log("config", "已导入点位 YAML 到主站「%s」：%s（新增 %d、覆盖 %d，其他区不动）"
-                % (master["name"], summary, added, overwritten),
+            summary = "、".join("%s %d 个" % (AREA_LABEL[a], area_counts.get(a, 0))
+                                 for a in AREAS if a in areas) or "0 个"
+            log("config", "已导入点位 YAML 到主站「%s」：%s（替换导入，删除旧点位 %d 个，"
+                "文件没涉及的区不动）" % (master["name"], summary, deleted),
                 master_id=master["id"], port=master["port"])
             return {"ok": True, "config": cfg, "warnings": warnings,
-                    "imported": len(entries), "added": added,
-                    "overwritten": overwritten, "areaCounts": area_counts,
-                    "summary": summary}
+                    "imported": len(entries), "deleted": deleted,
+                    "areaCounts": area_counts, "summary": summary}
 
     @app.get("/api/logs", summary="增量拉取日志（带 slaveId/masterId 和时间戳）")
     def api_logs(since: int = 0):
@@ -409,14 +419,22 @@ def create_app(manager):
                                      for s in current["slaves"]]
             else:
                 current["slaves"].append(slave)
+            # 替换语义：已有设备的全部区点位以导入文件为准，文件里没有的删除
+            old_keys = {(p["area"], p["address"]) for p in current["points"]
+                        if p["slaveId"] == slave["id"]}
+            deleted = len(old_keys - {(p["area"], p["address"]) for p in points})
             current["points"] = [p for p in current["points"] if p["slaveId"] != slave["id"]] + points
             current["ui"]["slaveId"] = slave["id"]
             cfg, warnings = manager.apply_config(current, quiet=True)
-            log("config", "%s从站「%s」Unit %d 端口 %d（YAML，%d 个点位）"
+            counts, summary = point_counts(points)
+            log("config", "%s从站「%s」Unit %d 端口 %d（YAML，点位以导入为准：%s，"
+                "删除旧点位 %d 个）"
                 % ("已按 YAML 保存" if existing else "已添加", slave["name"],
-                   slave["unitId"], slave["port"], len(points)),
+                   slave["unitId"], slave["port"], summary, deleted),
                 slave_id=slave["id"], port=slave["port"])
-            return {"ok": True, "config": cfg, "warnings": warnings, "slaveId": slave["id"]}
+            return {"ok": True, "config": cfg, "warnings": warnings,
+                    "slaveId": slave["id"], "pointCounts": counts,
+                    "deleted": deleted, "summary": summary}
 
 
     @app.post("/api/device-yaml", summary="用 YAML 添加/编辑单个设备（type=slave|master）")
@@ -436,13 +454,16 @@ def create_app(manager):
                 existing = next((m for m in current["masters"] if m["id"] == req.existing_id), None)
                 if existing is None:
                     raise ValueError("要编辑的主站设备不存在了，刷新页面再试")
+            deleted = 0
             if existing is not None:
                 master["id"] = existing["id"]
-                # YAML 没写扫描/点位设置时保留原设置，避免编辑连接参数清掉调试界面状态
+                # 替换语义：全部区点位以导入文件为准，文件里没有的区/点位删除
+                # （没写 watch 就是点位清空）。扫描范围不是点位，没写时保留原范围。
                 if "scan" not in req.yaml:
                     master["scan"] = existing["scan"]
-                if "watch" not in req.yaml:
-                    master["watch"] = existing["watch"]
+                old_keys = {(w["area"], w["address"]) for w in existing["watch"]}
+                deleted = len(old_keys - {(w["area"], w["address"])
+                                           for w in master["watch"]})
                 current["masters"] = [master if m["id"] == master["id"] else m
                                       for m in current["masters"]]
             else:
@@ -451,12 +472,17 @@ def create_app(manager):
                 current["masters"].append(master)
             current["ui"]["masterId"] = master["id"]
             cfg, warnings = manager.apply_config(current, quiet=True)
-            log("config", "%s主站设备「%s」连接 %s:%d Unit %d（YAML）"
+            counts, summary = point_counts(master["watch"])
+            log("config", "%s主站设备「%s」连接 %s:%d Unit %d（YAML，点位以导入为准：%s，"
+                "删除旧点位 %d 个）"
                 % ("已按 YAML 保存" if existing else "已添加", master["name"],
-                   master["host"], master["port"], master["unitId"]),
+                   master["host"], master["port"], master["unitId"],
+                   summary, deleted),
                 master_id=master["id"], port=master["port"])
             return {"ok": True, "config": cfg, "warnings": warnings,
-                    "deviceType": "master", "deviceId": master["id"], "masterId": master["id"]}
+                    "deviceType": "master", "deviceId": master["id"],
+                    "masterId": master["id"], "pointCounts": counts,
+                    "deleted": deleted, "summary": summary}
 
     @app.post("/api/masters-yaml", summary="导入主站连接 YAML（追加或替换）")
     def api_masters_yaml(req: MastersYamlRequest):

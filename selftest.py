@@ -3,8 +3,10 @@
 
 用法：python3 selftest.py
 
-用隔离的临时配置和临时端口启动程序，逐项验证三层导入导出、
-本区点位换区、新增点位重启保留、广播帧不匹配丢弃不断开。
+用隔离的临时配置和临时端口启动程序，逐项验证三层导入导出
+（本设备导出含四区全部点位、导入以文件为准替换删除旧点位、
+本区导入不影响其他区、校验失败不改配置）、重启保留、
+广播帧不匹配丢弃不断开。
 绝不读写项目根目录现有的 modbus_config.yaml（运行前后校验哈希），
 不连接任何真实网关（广播帧用本地模拟 TCP 服务端）。
 退出码：全部通过为 0，任一失败为 1。
@@ -153,7 +155,7 @@ def main():
         "    unit_id: 1\n"
         "    port: %d\n"
         "    protocol: tcp\n"
-        "    counts: {coil: 24, discrete: 16, holding: 1000, input: 100}\n"
+        "    counts: {coil: 4, discrete: 3, holding: 5, input: 2}\n"
         "    points:\n"
         "      - {area: holding, address: 10, name: 自检从站点位, value: 123, writable: true, behavior: static}\n"
         "masters:\n"
@@ -166,13 +168,14 @@ def main():
         "    timeout_sec: 3\n"
         "    poll_interval_ms: 0\n"
         "    scan:\n"
-        "      coil: {start: 0, count: 24}\n"
-        "      discrete: {start: 0, count: 16}\n"
-        "      holding: {start: 0, count: 20}\n"
-        "      input: {start: 0, count: 20}\n"
+        "      coil: {start: 0, count: 4}\n"
+        "      discrete: {start: 0, count: 3}\n"
+        "      holding: {start: 0, count: 5}\n"
+        "      input: {start: 0, count: 2}\n"
         "    watch:\n"
         "      - {area: holding, address: 10, name: 保持点位甲, poll_interval_ms: 0, decimals: 1, unit: 个}\n"
         "      - {area: coil, address: 3, name: 线圈点位乙, poll_interval_ms: 0}\n"
+        "      - {area: input, address: 1, name: 输入点位丙, poll_interval_ms: 0}\n"
         "ui: {slave_id: slave-1, master_id: master-1, area: holding}\n"
         % (web_port, slave_port, slave_port), encoding="utf-8")
 
@@ -185,10 +188,22 @@ def main():
         check("程序以隔离配置启动", "自检主站" in json.dumps(state, ensure_ascii=False),
               "版本 " + state.get("version", "?"))
 
-        # a1 全部设备层
+        # a1 全部设备层：导出每台设备四区全部点位（扫描/数量范围+范围外）
+        # 主站四区卡片数：线圈4 离散3 保持6(0~4+范围外10) 输入2；
+        # 从站保持 counts 扩到范围外点位10 -> 11，其余同主站
         exported_all = client.get("/api/config.yaml")
         check("全部设备层：导出含主站和从站",
               "自检主站" in exported_all and "自检从站" in exported_all)
+        check("全部设备层：导出含四区全部点位（主站+从站）",
+              exported_all.count("- {area: coil") == 8
+              and exported_all.count("- {area: discrete") == 6
+              and exported_all.count("- {area: holding") == 17
+              and exported_all.count("- {area: input") == 4,
+              "coil=%d discrete=%d holding=%d input=%d" % (
+                  exported_all.count("- {area: coil"),
+                  exported_all.count("- {area: discrete"),
+                  exported_all.count("- {area: holding"),
+                  exported_all.count("- {area: input")))
         resp = client.post_json("/api/import", {"text": exported_all})
         names = [m["name"] for m in resp["config"]["masters"]]
         check("全部设备层：导入导出的整份配置", resp.get("ok") and "自检主站" in names)
@@ -196,24 +211,75 @@ def main():
         master_id = state["config"]["masters"][0]["id"]
         slave_id = state["config"]["slaves"][0]["id"]
 
-        # a2 本设备层
+        # a2 本设备层：导出含四区全部点位，与当前区无关
         master_yaml = client.get("/api/devices/master/%s.yaml" % master_id)
-        check("本设备层：主站 YAML 含全部点位",
-              "保持点位甲" in master_yaml and "线圈点位乙" in master_yaml)
+        check("本设备层：主站 YAML 含四区全部点位",
+              master_yaml.count("- {area: coil") == 4
+              and master_yaml.count("- {area: discrete") == 3
+              and master_yaml.count("- {area: holding") == 6
+              and master_yaml.count("- {area: input") == 2
+              and "保持点位甲" in master_yaml and "线圈点位乙" in master_yaml
+              and "输入点位丙" in master_yaml,
+              "coil=%d discrete=%d holding=%d input=%d" % (
+                  master_yaml.count("- {area: coil"),
+                  master_yaml.count("- {area: discrete"),
+                  master_yaml.count("- {area: holding"),
+                  master_yaml.count("- {area: input")))
         slave_yaml = client.get("/api/devices/slave/%s.yaml" % slave_id)
-        check("本设备层：从站 YAML 含点位", "自检从站点位" in slave_yaml)
+        # 从站导入时 counts 会扩到范围外已定义点位（holding 10 -> 数量 11）
+        check("本设备层：从站 YAML 含四区全部点位",
+              slave_yaml.count("- {area: coil") == 4
+              and slave_yaml.count("- {area: discrete") == 3
+              and slave_yaml.count("- {area: holding") == 11
+              and slave_yaml.count("- {area: input") == 2
+              and "自检从站点位" in slave_yaml,
+              "coil=%d discrete=%d holding=%d input=%d" % (
+                  slave_yaml.count("- {area: coil"),
+                  slave_yaml.count("- {area: discrete"),
+                  slave_yaml.count("- {area: holding"),
+                  slave_yaml.count("- {area: input")))
         resp = client.post_json("/api/device-yaml",
                                 {"type": "master", "yaml": master_yaml,
                                  "existing_id": master_id})
-        check("本设备层：主站 YAML 导入回本设备", resp.get("ok") is True)
+        check("本设备层：主站 YAML 导入回本设备（点位不变）",
+              resp.get("ok") is True and resp.get("deleted") == 0
+              and len(watch_of(client, master_id)) == 15,
+              "deleted=%s summary=%s" % (resp.get("deleted"), resp.get("summary")))
 
-        # a3+b 本区点位层与换区
+        # a2b 设备导入替换：文件里只有 holding 10 + coil 3，其余旧点位全删
+        resp = client.post_json("/api/device-yaml", {
+            "type": "master", "existing_id": master_id,
+            "yaml": "device:\n  type: master\n  name: 自检主站\n"
+                    "  host: 127.0.0.1\n  port: %d\n  unit_id: 1\n"
+                    "  protocol: tcp\n  watch:\n"
+                    "    - {area: holding, address: 10, name: 保持点位甲, decimals: 1, unit: 个}\n"
+                    "    - {area: coil, address: 3, name: 线圈点位乙}\n"
+                    % slave_port})
+        watch = watch_of(client, master_id)
+        check("设备导入替换：旧点位删除、以导入为准",
+              resp.get("deleted") == 13 and len(watch) == 2
+              and not any(w["area"] == "input" for w in watch)
+              and not any(w["area"] == "discrete" for w in watch),
+              "deleted=%s 现有点位=%d summary=%s"
+              % (resp.get("deleted"), len(watch), resp.get("summary")))
+
+        # a3+b 本区点位层：导出本区全部点位、换区、替换导入
         holding_yaml = client.get("/api/masters/%s/points.yaml?area=holding" % master_id)
-        check("本区点位层：holding 导出只含 holding 点位",
-              "保持点位甲" in holding_yaml and "线圈点位乙" not in holding_yaml)
+        check("本区点位层：holding 导出含本区全部点位（扫描范围+范围外）",
+              holding_yaml.count("- {address:") == 6
+              and "保持点位甲" in holding_yaml and "线圈点位乙" not in holding_yaml,
+              "holding 点位数=%d" % holding_yaml.count("- {address:"))
         coil_yaml = client.get("/api/masters/%s/points.yaml?area=coil" % master_id)
-        check("本区点位换区：coil 导出只含 coil 点位",
-              "线圈点位乙" in coil_yaml and "保持点位甲" not in coil_yaml)
+        check("本区点位换区：coil 导出含本区全部点位",
+              coil_yaml.count("- {address:") == 4
+              and "线圈点位乙" in coil_yaml and "保持点位甲" not in coil_yaml)
+        # 先给 holding 加一个临时点位 55，再导入不含 55 的文件验证删除
+        client.post_json("/api/masters/%s/points-yaml" % master_id,
+                         {"area": "holding",
+                          "yaml": "area: holding\npoints:\n"
+                                  "  - {address: 10, name: 保持点位甲, decimals: 1, unit: 个}\n"
+                                  "  - {address: 55, name: 临时点位}\n"
+                                  "  - {address: 100, name: 范围外点位}\n"})
         resp = client.post_json(
             "/api/masters/%s/points-yaml" % master_id,
             {"area": "holding",
@@ -223,12 +289,50 @@ def main():
         watch = watch_of(client, master_id)
         holding10 = next((w for w in watch if w["area"] == "holding" and w["address"] == 10), {})
         coil3 = next((w for w in watch if w["area"] == "coil" and w["address"] == 3), {})
-        check("本区点位导入：同区同地址覆盖",
-              resp.get("overwritten") == 1 and holding10.get("name") == "保持点位甲改名",
-              "added=%s overwritten=%s" % (resp.get("added"), resp.get("overwritten")))
-        check("本区点位导入：其他区不动", coil3.get("name") == "线圈点位乙")
+        check("本区点位导入替换：旧点位 55 删除、文件点位为准",
+              resp.get("deleted") == 1 and holding10.get("name") == "保持点位甲改名"
+              and not any(w["area"] == "holding" and w["address"] == 55 for w in watch),
+              "deleted=%s summary=%s" % (resp.get("deleted"), resp.get("summary")))
+        check("本区点位导入替换：其他区不动", coil3.get("name") == "线圈点位乙")
         check("新增范围外点位 holding 100",
               any(w["area"] == "holding" and w["address"] == 100 for w in watch))
+
+        # 校验失败不改配置：重复地址的本区文件 + 重复 watch 的设备文件
+        import urllib.error
+        before_watch = json.dumps(watch_of(client, master_id), sort_keys=True)
+        failed = 0
+        for path, body in [
+                ("/api/masters/%s/points-yaml" % master_id,
+                 {"area": "holding",
+                  "yaml": "area: holding\npoints:\n  - {address: 10}\n  - {address: 10}\n"}),
+                ("/api/device-yaml",
+                 {"type": "master", "existing_id": master_id,
+                  "yaml": "device: {type: master, name: 自检主站, host: 127.0.0.1, "
+                          "port: %d, unit_id: 1, watch: [{area: holding, address: 10}, "
+                          "{area: holding, address: 10}]}\n" % slave_port})]:
+            try:
+                client.post_json(path, body)
+            except urllib.error.HTTPError:
+                failed += 1
+        check("校验失败不改配置：重复点位文件被拒、现有点位不变",
+              failed == 2
+              and json.dumps(watch_of(client, master_id), sort_keys=True) == before_watch)
+
+        # 从站设备导入替换：文件只有 holding 10，其余旧点位全删
+        resp = client.post_json("/api/device-yaml", {
+            "type": "slave", "existing_id": slave_id,
+            "yaml": "device:\n  type: slave\n  name: 自检从站\n  unit_id: 1\n"
+                    "  port: %d\n  protocol: tcp\n"
+                    "  counts: {coil: 4, discrete: 3, holding: 5, input: 2}\n"
+                    "  points:\n"
+                    "    - {area: holding, address: 10, name: 自检从站点位, value: 123}\n"
+                    % slave_port})
+        state = client.get_json("/api/state")
+        slave_points = [pt for pt in state["config"]["points"]
+                        if pt["slaveId"] == slave_id]
+        check("从站设备导入替换：旧点位删除、以导入为准",
+              resp.get("deleted") == 19 and len(slave_points) == 1,
+              "deleted=%s 现有点位=%d" % (resp.get("deleted"), len(slave_points)))
 
         # d 广播帧丢弃不断开
         ready = threading.Event()
@@ -257,7 +361,7 @@ def main():
         check("重启保留：holding 100 点位重启后仍在",
               any(w["area"] == "holding" and w["address"] == 100
                   and w.get("name") == "范围外点位" for w in watch))
-        check("重启保留：覆盖后的点位名仍在",
+        check("重启保留：替换导入后的点位名仍在",
               any(w["area"] == "holding" and w["address"] == 10
                   and w.get("name") == "保持点位甲改名" for w in watch))
     except Exception as e:
