@@ -76,9 +76,9 @@ def master_template_yaml(port=502):
     header = (
         "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
         "# host/port 是要连接的地址；主站设备不填 Unit ID，站号在点位上（界面显示 1!40011）\n"
-        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；poll_interval_ms 指令发送间隔 ms（默认 0=只轮询一次；>0 发送完一条指令等待该时间才发送下一条）；auto_connect 是否自动连接（开启后启动系统就自动连接设备，并且开始按配置轮询，默认 false）\n"
+        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；command_interval_ms 设备指令发送间隔 ms（每发一条指令等待该时间才发送下一条，0=不等待）；auto_connect 是否自动连接（开启后启动系统就自动连接设备，并且开始按配置轮询，默认 false）\n"
         "# watch 是点位（默认空，只有写了的才有）：unit_id 站号，address 协议地址（0 起，也可写 \"1!40011\"），\n"
-        "# 点位 poll_interval_ms 没设/为 0 按设备间隔，都为 0 只轮询一次；decimals 小数点；unit 工程单位\n"
+        "# 点位 collect_interval_s 采集间隔 s（最小 0.1，0=只采集一次）；decimals 小数点；unit 工程单位\n"
     )
     return header + yaml_dump({"device": {
         "type": "master",
@@ -513,14 +513,20 @@ def create_app(manager):
                 while True:
                     try:
                         entry = q.get(timeout=0.5)
-                        yield "event: log\ndata: %s\n\n" % json.dumps(entry, ensure_ascii=False)
-                        # 把队列里积压的一并推完，避免逐条等
-                        while True:
+                        # 日志节流合并：200ms 内积压的日志攒成一批再推，
+                        # 广播洪水时不逐条轰前端（前端再 rAF 合并渲染）
+                        batch = [entry]
+                        import time as _t
+                        deadline = _t.monotonic() + 0.2
+                        while _t.monotonic() < deadline:
                             try:
-                                entry = q.get_nowait()
+                                batch.append(q.get(
+                                    timeout=max(0.01, deadline - _t.monotonic())))
                             except queue_module.Empty:
                                 break
-                            yield "event: log\ndata: %s\n\n" % json.dumps(entry, ensure_ascii=False)
+                        yield "".join(
+                            "event: log\ndata: %s\n\n"
+                            % json.dumps(e, ensure_ascii=False) for e in batch)
                     except queue_module.Empty:
                         pass
                     state = manager.state()
@@ -556,7 +562,8 @@ def create_app(manager):
     @app.post("/api/config", summary="保存整份配置（立即生效并写 YAML 文件）")
     def api_save_config(req: ConfigRequest):
         cfg, warnings = manager.apply_config(req.config, quiet=req.quiet)
-        return {"ok": True, "config": cfg, "warnings": warnings}
+        return {"ok": True, "config": cfg, "warnings": warnings,
+                "configRev": manager.config_rev}
 
     @app.post("/api/reset", summary="恢复程序内嵌的示例配置")
     def api_reset():
@@ -781,7 +788,7 @@ def create_app(manager):
                             for _ in range(8)),
                         "area": req.area, "unitId": unit_id,
                         "address": address, "name": "",
-                        "pollIntervalMs": 0, "decimals": 0, "unit": ""})
+                        "collectIntervalSec": 0, "decimals": 0, "unit": ""})
                     have.add((unit_id, req.area, address))
                     added += 1
             cfg, warnings = manager.apply_config(current, quiet=True)

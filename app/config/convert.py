@@ -14,10 +14,12 @@ def _pick(obj, *keys):
     return None
 
 
-def _poll_ms_from_yaml(obj):
-    """YAML 指令发送间隔 -> ms。新字段 poll_interval_ms 优先；
-    上一版 poll_interval_s 秒自动乘 1000 迁移（1->1000、0.1->100）。"""
-    ms = _pick(obj, "poll_interval_ms", "pollIntervalMs", "interval_ms",
+def _cmd_ms_from_yaml(obj):
+    """设备指令发送间隔 -> ms（总线节流，0=不等待）。
+    新字段 command_interval_ms；旧 poll_interval_ms 直接作 ms；
+    更早 poll_interval_s 秒乘 1000 迁移（1->1000、0.1->100）。"""
+    ms = _pick(obj, "command_interval_ms", "cmdIntervalMs",
+               "poll_interval_ms", "pollIntervalMs", "interval_ms",
                "指令发送间隔")
     if ms is not None:
         return ms
@@ -31,13 +33,38 @@ def _poll_ms_from_yaml(obj):
     return 0
 
 
-def _strict_poll_ms(value, label):
+def _collect_sec_from_yaml(obj):
+    """点位采集间隔 -> s（最小 0.1，0=只采集一次）。
+    新字段 collect_interval_s；旧 poll_interval_s 保持秒；
+    旧 poll_interval_ms 除以 1000 转秒（500->0.5）。"""
+    sec = _pick(obj, "collect_interval_s", "collectIntervalSec",
+                "poll_interval_s", "pollIntervalSec", "采集间隔")
+    if sec is not None:
+        return sec
+    ms = _pick(obj, "poll_interval_ms", "pollIntervalMs", "interval_ms")
+    if ms is not None:
+        try:
+            return float(ms) / 1000.0
+        except (TypeError, ValueError):
+            return ms
+    return 0
+
+
+def _strict_cmd_ms(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)) \
             or not (0 <= value <= 3600000):
-        raise ValueError("%s 要在 0~3600000 ms（默认 0=只轮询一次；>0 发送完"
-                         "一条指令等待该时间才发送下一条），写的是 %s。"
+        raise ValueError("%s 要在 0~3600000 ms（每发一条指令等待该时间"
+                         "才发送下一条，0=不等待），写的是 %s。"
                          % (label, value))
     return int(round(value))
+
+
+def _strict_collect_sec(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not (value == 0 or 0.1 <= value <= 3600):
+        raise ValueError("%s 要么 0（只采集一次）要么 0.1~3600 s"
+                         "（最小 0.1s），写的是 %s。" % (label, value))
+    return round(float(value), 3) if value else 0
 
 
 # 三种导出文件靠顶层 export_kind 区分，导入选错类型明确报错：
@@ -171,13 +198,13 @@ def master_to_yaml(m):
         "default_unit_id": m.get("defaultUnitId", 1),
         "protocol": m["protocol"],
         "timeout_sec": timeout,
-        "poll_interval_ms": m.get("pollIntervalMs", 0),
+        "command_interval_ms": m.get("cmdIntervalMs", 0),
         "auto_connect": bool(m.get("autoConnect", False)),
         "scan": {a: {"start": m["scan"][a]["start"], "count": m["scan"][a]["count"]}
                  for a in AREAS},
         "watch": [{"area": w["area"], "unit_id": w.get("unitId", 1),
                    "address": w["address"], "name": w.get("name", ""),
-                   "poll_interval_ms": w.get("pollIntervalMs", 0),
+                   "collect_interval_s": w.get("collectIntervalSec", 0),
                    "decimals": w.get("decimals", 0),
                    "unit": w.get("unit", "")}
                   for w in m.get("watch", [])],
@@ -211,8 +238,9 @@ def device_to_yaml(slave, points):
 
 
 def masters_to_yaml(masters):
-    header = ("# 主站连接导出（YAML）：含指令发送间隔和点位设置（只含配置里有的点位）\n"
-              "# poll_interval_ms: 指令发送间隔 ms（默认 0=只轮询一次；>0 发送完一条指令等待该时间才发送下一条）；上一版 poll_interval_s 秒导入自动换算；auto_connect: 是否自动连接\n"
+    header = ("# 主站连接导出（YAML）：含设备指令发送间隔和点位采集间隔（只含配置里有的点位）\n"
+              "# command_interval_ms: 设备指令发送间隔 ms（每发一条指令等待该时间才发送下一条，0=不等待）；\n"
+              "# 点位 collect_interval_s: 采集间隔 s（最小 0.1，0=只采集一次）；auto_connect: 是否自动连接\n"
               "# 点位 unit_id 是站号（界面显示 1!40011），unit 是工程单位\n")
     return header + yaml_dump({"masters": [master_to_yaml(m) for m in masters]})
 
@@ -321,7 +349,7 @@ def _master_from_yaml(raw):
                           "unitId": parsed_unit if parsed_unit is not None else default_unit,
                           "address": parsed_addr if parsed_addr is not None else w.get("address", 0),
                           "name": w.get("name", ""),
-                          "pollIntervalMs": _poll_ms_from_yaml(w),
+                          "collectIntervalSec": _collect_sec_from_yaml(w),
                           # 旧配置的 enabled/watch_enabled 兼容读取但忽略：不再有监视开关
                           "decimals": _pick(w, "decimals", "decimal_places", "小数点") or 0,
                           "unit": w.get("unit", "") if isinstance(w.get("unit"), str) else ""})
@@ -334,7 +362,7 @@ def _master_from_yaml(raw):
         "defaultUnitId": default_unit,
         "protocol": m.get("protocol", "tcp"),
         "timeoutSec": _pick(m, "timeout_sec", "timeoutSec") or 3,
-        "pollIntervalMs": _poll_ms_from_yaml(m),
+        "cmdIntervalMs": _cmd_ms_from_yaml(m),
         "autoConnect": _pick(m, "auto_connect", "autoConnect") is True
                        or _pick(m, "auto_connect", "autoConnect") == "true",
         "scan": scan,
@@ -536,7 +564,7 @@ def master_device_to_yaml(master):
     own = master.get("watch", [])
     header = ("# 单设备导出（包含点位）：%s（%s:%d），含配置里全部四个区的点位（%s）\n"
               "# 点位 unit_id 是站号（界面显示 1!40011），address 是协议地址（0 起），unit 是工程单位；\n"
-              "# 导入也认 address: \"1!40011\" 这种 Unit!参考地址写法。poll_interval_ms 指令发送间隔 ms，0 只轮询一次（上一版 poll_interval_s 秒自动换算）。\n"
+              "# 导入也认 address: \"1!40011\" 这种 Unit!参考地址写法。command_interval_ms 设备指令发送间隔 ms（0=不等待），点位 collect_interval_s 采集间隔 s（0=只采集一次）。\n"
               "# 导入单设备：在「添加设备」里选主站，或在已有主站「编辑设备」里导入这个文件；\n"
               "# 导入到已有设备时点位以导入文件为准，文件里没有的区/点位会被删除。\n"
               % (master["name"], master["host"], master["port"],
@@ -573,7 +601,7 @@ def parse_master_yaml(text):
         raise ValueError("default_unit_id（默认站号）要在 0~247。")
     if m.get("protocol", "tcp") not in ("tcp", "rtu"):
         raise ValueError("protocol 只能是 tcp（标准 Modbus TCP）或 rtu（TCP 转 RTU）。")
-    _strict_poll_ms(_poll_ms_from_yaml(m), "poll_interval_ms（指令发送间隔 ms）")
+    _strict_cmd_ms(_cmd_ms_from_yaml(m), "command_interval_ms（设备指令发送间隔 ms）")
     # 点位整文件校验：替换导入前先全部验完，非法不写配置、不静默丢点位
     watch_raw = m.get("watch")
     if watch_raw is not None and not isinstance(watch_raw, list):
@@ -606,8 +634,8 @@ def parse_master_yaml(text):
             raise ValueError("点位重复：Unit %d %s 地址 %d 写了两次。"
                              % (point_unit, AREA_LABEL[area], address))
         seen.add((point_unit, area, address))
-        _strict_poll_ms(_poll_ms_from_yaml(w),
-                        "watch 第 %d 条点位 poll_interval_ms" % idx)
+        _strict_collect_sec(_collect_sec_from_yaml(w),
+                            "watch 第 %d 条点位 collect_interval_s（采集间隔 s）" % idx)
         dec_raw = _pick(w, "decimals", "decimal_places", "小数点")
         if dec_raw is not None:
             _strict_int(dec_raw, "watch 第 %d 条点位 decimals" % idx, 0, 6)
@@ -629,7 +657,7 @@ def master_area_points_to_yaml(master, area):
         "# 导入点位：在主站调试点「导入点位」，导入到当前主站设备；这个区的点位\n"
         "# 以导入文件为准（先删现有本区点位再导入），其他区点位不动。\n"
         "# unit_id 站号（界面显示 1!40011，也可写 address: \"1!40011\"）；address 协议地址（0 起）；\n"
-        "# poll_interval_ms 指令发送间隔 ms（点位 0 按设备间隔，都为 0 只轮询一次；上一版 poll_interval_s 秒导入自动换算）；decimals 小数点；unit 工程单位\n"
+        "# collect_interval_s 采集间隔 s（最小 0.1，0=只采集一次；旧 poll_interval_s 保持秒、旧 poll_interval_ms 除以1000转秒）；decimals 小数点；unit 工程单位\n"
         % (master["name"], master["host"], master["port"],
            AREA_LABEL[area], area, len(own)))
     doc = {
@@ -638,7 +666,7 @@ def master_area_points_to_yaml(master, area):
         "area": area,
         "points": [{"unit_id": w.get("unitId", 1), "address": w["address"],
                     "name": w.get("name", ""),
-                    "poll_interval_ms": w.get("pollIntervalMs", 0),
+                    "collect_interval_s": w.get("collectIntervalSec", 0),
                     "decimals": w.get("decimals", 0),
                     "unit": w.get("unit", "")} for w in own],
     }
@@ -674,8 +702,7 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
     区集合含顶层 area（即使 points 为空），导入替换时据此清空该区；
     每条点位自带的 area 也计入。内部 watch 字段，无 id。
 
-    容忍别名：points/watch、address/addr、poll_interval_ms（上一版
-    poll_interval_s 秒自动换算成 ms）、decimals/decimal_places、中文区名等。每条点位可自带 area，
+    容忍别名：points/watch、address/addr、collect_interval_s（旧 poll_interval_s 保持秒、旧 poll_interval_ms 除以1000）、decimals/decimal_places、中文区名等。每条点位可自带 area，
     没写用顶层 area，再没写用 default_area（当前选中区）。
     校验失败抛 ValueError，调用方不得写配置。
     """
@@ -704,7 +731,7 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
             items = [doc]
     if items is None:
         raise ValueError("没找到点位列表。YAML 应该像导出的那样有 points: 列表，"
-                         "每条写 unit_id / address / name / poll_interval_ms / decimals / unit。")
+                         "每条写 unit_id / address / name / collect_interval_s / decimals / unit。")
     top_area = _area_from_raw(doc_area, default_area)
     entries = []
     areas = {top_area} if top_area else set()
@@ -735,8 +762,8 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
             raise ValueError("点位重复：Unit %d %s 地址 %d 写了两次。"
                              % (point_unit, AREA_LABEL[area], address))
         seen.add(key)
-        poll = _strict_poll_ms(_poll_ms_from_yaml(raw),
-                               "第 %d 条点位 poll_interval_ms" % idx)
+        poll = _strict_collect_sec(_collect_sec_from_yaml(raw),
+                                   "第 %d 条点位 collect_interval_s（采集间隔 s）" % idx)
         dec_raw = _pick(raw, "decimals", "decimal_places", "decimal", "小数点")
         decimals = 0 if dec_raw is None else _strict_int(
             dec_raw, "第 %d 条点位 decimals" % idx, 0, 6)
@@ -749,7 +776,7 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
             decimals, unit = 0, ""
         areas.add(area)
         entries.append({"area": area, "unitId": point_unit, "address": address,
-                        "name": name, "pollIntervalMs": poll,
+                        "name": name, "collectIntervalSec": poll,
                         "decimals": decimals, "unit": unit})
     return entries, areas
 

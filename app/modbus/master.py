@@ -958,10 +958,10 @@ def master_connection(raw_conn, action):
 # ------------------------------------------------------------- 自动连接轮询
 # 主站设备开了 autoConnect（是否自动连接）：程序启动（或保存开启）后
 # 后端自动连接该设备并开始轮询，不用打开网页点「开始轮询」。
-# 指令发送间隔语义与网页一致（单位 ms）：点位间隔 >0 用点位的，
-# 否则用设备间隔；都为 0 只轮询一次（启动后读一遍就停，连接保持）。
-# 发送完一条指令、收到响应（或超时）后等待该时间才发送下一条，
-# 不是固定周期起点。连接失败记日志、不阻塞启动，
+# 两个间隔与网页一致：点位采集间隔 collectIntervalSec（s，最小 0.1，
+# 0=只采集一次）决定多久采一次；设备指令发送间隔 cmdIntervalMs（ms，
+# 0=不等待）决定每发一条指令后等多久才发下一条（总线节流）。
+# 连接失败记日志、不阻塞启动，
 # 后续轮询按长连接退避自动重连。
 
 _auto_pollers = {}  # master_id -> {fingerprint, stop, thread, state, lastError}
@@ -971,22 +971,17 @@ _auto_poll_lock = threading.Lock()
 def _auto_fingerprint(master):
     watch = tuple(sorted(
         (w.get("id", ""), w.get("area"), w.get("unitId", 1),
-         w.get("address"), w.get("pollIntervalMs", 0))
+         w.get("address"), w.get("collectIntervalSec", 0))
         for w in master.get("watch", [])))
     return (master.get("host"), master.get("port"), master.get("protocol"),
-            master.get("timeoutSec"), master.get("pollIntervalMs", 0), watch)
-
-
-def _effective_interval_ms(master, w):
-    if w and w.get("pollIntervalMs"):
-        return float(w["pollIntervalMs"])
-    return float(master.get("pollIntervalMs") or 0)
+            master.get("timeoutSec"), master.get("cmdIntervalMs", 0), watch)
 
 
 def _poll_groups(master):
+    # 按点位采集间隔（秒）分组：>0 持续采集，0 只采集一次
     groups, once = {}, []
     for w in master.get("watch", []):
-        interval = _effective_interval_ms(master, w)
+        interval = float(w.get("collectIntervalSec") or 0)
         if not interval:
             once.append(w)
         else:
@@ -994,18 +989,18 @@ def _poll_groups(master):
     return groups, once
 
 
-def _read_group(master, points, interval_ms):
-    """一组点位按区分开顺序读（指令之间等 interval_ms 毫秒）。返回是否有错。"""
+def _read_group(master, points, cmd_ms):
+    """一组点位按区分开顺序读（指令之间等设备指令间隔 cmd_ms 毫秒）。"""
     by_area = {}
     for w in points:
         by_area.setdefault(w["area"], []).append(w)
     had_error = False
     areas = sorted(by_area, key=lambda a: AREAS.index(a))
     for idx, area in enumerate(areas):
-        if idx and interval_ms:
-            time.sleep(interval_ms / 1000.0)
+        if idx and cmd_ms:
+            time.sleep(cmd_ms / 1000.0)
         result = master_read_points(
-            master, area, poll=True, interval_sec=interval_ms / 1000.0,
+            master, area, poll=True, interval_sec=cmd_ms / 1000.0,
             points=[{"unitId": w.get("unitId", 1), "address": w["address"]}
                     for w in by_area[area]])
         if result.get("error"):
@@ -1021,7 +1016,7 @@ def _auto_poll_loop(master, entry):
         "（共 %d 个点位%s）"
         % (name, master.get("host"), master.get("port"),
            len(master.get("watch", [])),
-           "，间隔为 0 的 %d 个只轮询一次" % len(once) if once else ""),
+           "，采集间隔为 0 的 %d 个只采集一次" % len(once) if once else ""),
         master_id=master.get("id"), port=master.get("port"))
     # 先连接（失败记日志不阻塞，后续轮询会按退避重连）
     test = master_test(master)
@@ -1033,9 +1028,10 @@ def _auto_poll_loop(master, entry):
             master_id=master.get("id"), port=master.get("port"))
     else:
         entry["state"] = "polling"
+    cmd_ms = float(master.get("cmdIntervalMs") or 0)
     if once and not stop.is_set():
-        _read_group(master, once, 0)
-        log("system", "主站「%s」自动轮询：间隔为 0 的 %d 个点位已只轮询一次"
+        _read_group(master, once, cmd_ms)
+        log("system", "主站「%s」自动轮询：采集间隔为 0 的 %d 个点位已只采集一次"
             % (name, len(once)), master_id=master.get("id"),
             port=master.get("port"))
     if not groups:
@@ -1049,10 +1045,11 @@ def _auto_poll_loop(master, entry):
             if stop.is_set():
                 break
             if now >= due[interval]:
-                had_error = _read_group(master, groups[interval], interval)
+                cycle_start = time.monotonic()
+                had_error = _read_group(master, groups[interval], cmd_ms)
                 entry["state"] = "reconnecting" if had_error else "polling"
-                # 指令发送间隔：这组指令全部发完/收到响应后，等 interval ms 再发
-                due[interval] = time.monotonic() + interval / 1000.0
+                # 采集间隔（秒）：下一轮采集到期 = 本轮开始 + interval s
+                due[interval] = cycle_start + interval
             if next_due is None or due[interval] < next_due:
                 next_due = due[interval]
         wait = 0.2 if next_due is None else max(

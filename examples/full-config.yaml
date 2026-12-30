@@ -21,7 +21,7 @@ masters:
     default_unit_id: 1
     protocol: tcp
     timeout_sec: 3
-    poll_interval_ms: 0
+    command_interval_ms: 0
     watch:
-      - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_ms: 0}
+      - {area: holding, unit_id: 1, address: 10, name: 产量计数器, collect_interval_s: 0}
 ui: {slave_id: slave-1, master_id: master-1, area: coil}

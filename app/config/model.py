@@ -39,16 +39,35 @@ def _num(v, fallback, lo, hi):
     return min(hi, max(lo, n))
 
 
-def _poll_ms(obj):
-    """指令发送间隔 ms（默认 0=只轮询一次；>0 发送完一条指令等待该
-    时间才发送下一条）。上一版 pollIntervalSec 秒自动乘 1000 迁移
-    （1->1000、0.1->100），不丢设置。"""
+def _cmd_ms(obj):
+    """设备级指令发送间隔 ms：每发一条指令等待该毫秒才发下一条
+    （总线节流），0=不等待。旧字段迁移：pollIntervalMs 直接作 ms，
+    pollIntervalSec 秒乘 1000。"""
     if isinstance(obj, dict):
-        if obj.get("pollIntervalMs") is not None:
-            return int(round(_num(obj.get("pollIntervalMs"), 0, 0, 3600000)))
+        for key in ("cmdIntervalMs", "commandIntervalMs", "pollIntervalMs"):
+            if obj.get(key) is not None:
+                return int(round(_num(obj.get(key), 0, 0, 3600000)))
         if obj.get("pollIntervalSec") is not None:
             return int(round(_num(obj.get("pollIntervalSec"), 0, 0, 3600) * 1000))
     return 0
+
+
+def _collect_sec(obj):
+    """点位级采集间隔 s：多久采集一次，最小 0.1s，0=只采集一次。
+    旧字段迁移：pollIntervalSec 保持秒，pollIntervalMs 除以 1000 转秒。
+    配置文件加载时小于 0.1 的正数按 0.1（不让旧配置打不开）；
+    界面/YAML 导入严格校验报错。"""
+    value = None
+    if isinstance(obj, dict):
+        if obj.get("collectIntervalSec") is not None:
+            value = _num(obj.get("collectIntervalSec"), 0, 0, 3600)
+        elif obj.get("pollIntervalSec") is not None:
+            value = _num(obj.get("pollIntervalSec"), 0, 0, 3600)
+        elif obj.get("pollIntervalMs") is not None:
+            value = _num(obj.get("pollIntervalMs"), 0, 0, 3600000) / 1000.0
+    if not value:
+        return 0
+    return round(max(0.1, value), 3)
 
 
 def default_scan():
@@ -60,13 +79,13 @@ def default_master():
     # 主站设备本身不带 Unit ID：Unit 在点位上（1!10001 写法），
     # defaultUnitId 只是新增点位/手动发送时的默认站号。
     return {"id": "master-1", "name": "本机从站", "host": "127.0.0.1", "port": 502,
-            "defaultUnitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 0,
+            "defaultUnitId": 1, "protocol": "tcp", "timeoutSec": 3, "cmdIntervalMs": 0,
             "autoConnect": False,
             "scan": default_scan(),
             "watch": [{"id": "watch-1", "area": "holding", "unitId": 1, "address": 10,
-                       "name": "产量计数器", "pollIntervalMs": 0},
+                       "name": "产量计数器", "collectIntervalSec": 0},
                       {"id": "watch-2", "area": "coil", "unitId": 1, "address": 3,
-                       "name": "报警灯", "pollIntervalMs": 500}]}
+                       "name": "报警灯", "collectIntervalSec": 0.5}]}
 
 
 def sanitize_master(m, seen_ids):
@@ -104,7 +123,7 @@ def sanitize_master(m, seen_ids):
                 "unitId": unit_id,
                 "address": address,
                 "name": _safe_name(w.get("name"), ""),
-                "pollIntervalMs": _poll_ms(w),
+                "collectIntervalSec": _collect_sec(w),
                 # 小数点：显示值 = 原始值 / 10^decimals（如 250 -> 25.0），写入反算
                 "decimals": int(round(_num(w.get("decimals"), 0, 0, 6))),
                 "unit": _safe_name(w.get("unit"), "")[:16],
@@ -118,9 +137,9 @@ def sanitize_master(m, seen_ids):
         "defaultUnitId": default_unit,
         "protocol": "rtu" if m.get("protocol") == "rtu" else "tcp",
         "timeoutSec": _num(m.get("timeoutSec"), 3, 0.5, 30),
-        # 指令发送间隔 ms：默认 0。点位没设间隔时按它；两者都为 0
-        # 该点位只轮询一次（读一遍就停）。上一版秒字段自动迁移。
-        "pollIntervalMs": _poll_ms(m),
+        # 设备指令发送间隔 ms：每发一条指令等待该毫秒才发下一条，
+        # 0=不等待（与点位采集间隔是两个概念）。旧字段自动迁移。
+        "cmdIntervalMs": _cmd_ms(m),
         # 是否自动连接：开启后启动系统就自动连接设备，并且开始按配置轮询（默认关）
         "autoConnect": m.get("autoConnect") is True,
         "scan": scan,

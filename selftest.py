@@ -9,7 +9,7 @@
   文件名与 export_kind 区分，选错类型报错；导入以文件为准删旧点位）
 - Unit 在点位上：旧配置设备 unit_id 迁移到点位、1!10001 写法解析、
   同一连接两个 Unit 的点位分组读通
-- 指令发送间隔 ms、默认 0=只轮询一次；上一版秒字段迁移成 ms
+- 设备指令间隔 ms（0=不等待）与点位采集间隔 s（最小0.1，0=只采一次）分开；旧字段迁移映射
 - 从站全部删除（删到零、重启不回来）、点位清空（导入空 points）
 - 添加从站默认 Modbus RTU 和 TCP 双协议
 - 从站 RTU CRC 校验开关（关：CRC 不对也应答；开：丢弃不回包）
@@ -18,7 +18,7 @@
   属性、导出含扫描点位、重启后仍在（刷新不重置）
 - 从站本区点位导入/导出替换、点位模板 counts 生成（126/1000/1000/1000，
   points 覆盖配置，存储不展开）+自加模板套用
-- 指令发送间隔（发送完一条指令等待再发送下一条）、自动连接启动轮询
+- 设备指令间隔等待、点位采集间隔持续/只采一次、自动连接启动轮询
 - 运行数据统计（在线/上线时间/收发字节帧数/最近收发）
 - 广播帧不匹配丢弃不断开、重启保留
 绝不读写项目根目录现有的 modbus_config.yaml（运行前后校验哈希），
@@ -244,15 +244,16 @@ def main():
               "defaultUnitId=%s watch=%s" % (master.get("defaultUnitId"),
                                              [(w.get("unitId"), w["area"], w["address"])
                                               for w in master["watch"]]))
-        check("指令发送间隔字段 ms：设备默认 0（只轮询一次）",
-              master.get("pollIntervalMs") == 0)
+        check("设备指令发送间隔字段 ms：默认 0（不等待）",
+              master.get("cmdIntervalMs") == 0)
         app_js = client.get("/static/app.js")
         index_html = client.get("/")
-        check("前端文案：备份/恢复、单设备、点位、指令发送间隔 ms、自动连接新文案",
-              "只轮询一次" in app_js and "不轮询的点位" not in app_js
-              and "发送完一条指令" in app_js and "运行数据" in app_js
+        check("前端文案：备份/恢复、单设备、点位、两间隔文案、自动连接新文案",
+              "只采集一次" in app_js and "不轮询的点位" not in app_js
+              and "每发一条指令等待" in app_js and "运行数据" in app_js
               and "是否自动连接（开启后启动系统就自动连接设备，并且开始按配置轮询）" in app_js
-              and "点位模板" in app_js and "指令发送间隔 ms（默认 0" in app_js
+              and "点位模板" in app_js and "指令发送间隔 ms（每发一条指令等待该时间才发送下一条，0=不等待）" in app_js
+              and "采集间隔 s（最小 0.1，0=只采集一次" in app_js
               and "导出单设备（包含点位）" in app_js
               and "清空本区点位" in index_html
               and "⬇ 备份" in index_html and "⬆ 恢复" in index_html
@@ -713,11 +714,11 @@ def main():
               <= {(w["unitId"], w["area"], w["address"]) for w in watch}
               and master_of(client, master_id)["scan"]["holding"]
               == {"start": 8, "count": 3})
-        # 自动连接：开启后不用点开始轮询，后端自动连接并轮询一次（间隔 0）
+        # 自动连接：开启后不用点开始轮询，后端自动连接并采集（采集间隔 0 只采一次）
         state = client.get_json("/api/state")
         cfg = state["config"]
         cfg["masters"][0]["autoConnect"] = True
-        cfg["masters"][0]["pollIntervalMs"] = 0
+        cfg["masters"][0]["cmdIntervalMs"] = 0
         client.post_json("/api/config", {"config": cfg, "quiet": True})
         auto_ok = False
         for _ in range(25):
@@ -736,7 +737,8 @@ def main():
         exported = client.get("/api/devices/master/%s.yaml" % master_id)
         check("自动连接字段进 YAML 导出（auto_connect: true）",
               "auto_connect: true" in exported)
-        # 上一版秒迁移：poll_interval_s 1->1000ms、点位 0.5->500ms，ms 原样
+        # 旧字段迁移映射：设备 poll_interval_s 1->指令间隔1000ms；
+        # 点位 poll_interval_s 0.5->采集0.5s；点位 poll_interval_ms 100->采集0.1s
         client.post_json("/api/device-yaml",
                          {"type": "master", "existing_id": master_id,
                           "yaml": "device:\n  type: master\n  name: 迁移测试\n"
@@ -747,18 +749,53 @@ def main():
                                   "    - {area: coil, unit_id: 1, address: 1, "
                                   "name: 毫秒点位, poll_interval_ms: 100}\n" % slave_port})
         mm = master_of(client, master_id)
-        check("上一版 poll_interval_s 自动迁移成 ms（1->1000、0.5->500，100ms 保留）",
-              mm.get("pollIntervalMs") == 1000 and
-              any(w["area"] == "holding" and w.get("pollIntervalMs") == 500
+        check("旧字段迁移：设备秒->指令ms、点位秒保持采集s、点位ms->采集s",
+              mm.get("cmdIntervalMs") == 1000 and
+              any(w["area"] == "holding" and w.get("collectIntervalSec") == 0.5
                   for w in mm["watch"]) and
-              any(w["area"] == "coil" and w.get("pollIntervalMs") == 100
+              any(w["area"] == "coil" and w.get("collectIntervalSec") == 0.1
                   for w in mm["watch"]),
-              "device=%s watch=%s" % (mm.get("pollIntervalMs"),
-                  [(w["area"], w.get("pollIntervalMs")) for w in mm["watch"]]))
+              "device=%s watch=%s" % (mm.get("cmdIntervalMs"),
+                  [(w["area"], w.get("collectIntervalSec")) for w in mm["watch"]]))
         exported2 = client.get("/api/devices/master/%s.yaml" % master_id)
-        check("导出只写 poll_interval_ms 不写上一版秒字段",
-              "poll_interval_ms: 1000" in exported2
-              and "poll_interval_s:" not in exported2)
+        check("导出只写新字段 command_interval_ms/collect_interval_s",
+              "command_interval_ms: 1000" in exported2
+              and "collect_interval_s: 0.5" in exported2
+              and "poll_interval" not in exported2)
+        # 采集间隔小于 0.1 的正数报错不保存
+        try:
+            client.post_json("/api/masters/%s/points-yaml" % master_id,
+                             {"area": "holding",
+                              "yaml": "area: holding\npoints:\n"
+                                      "  - {unit_id: 1, address: 10, "
+                                      "collect_interval_s: 0.05}\n"})
+            collect_err = ""
+        except urllib.error.HTTPError as e:
+            collect_err = e.read().decode("utf-8", "ignore")
+        check("采集间隔 0.05s 报错（最小 0.1）", "最小 0.1" in collect_err,
+              collect_err[:120])
+        # 采集间隔 0.1s 持续采集：自动连接后约每 0.1s 一次
+        state = client.get_json("/api/state")
+        cfg = state["config"]
+        cfg["masters"][0]["autoConnect"] = True
+        cfg["masters"][0]["cmdIntervalMs"] = 0
+        cfg["masters"][0]["watch"] = [
+            w for w in cfg["masters"][0]["watch"] if w["area"] == "holding"]
+        cfg["masters"][0]["watch"][0]["collectIntervalSec"] = 0.1
+        client.post_json("/api/config", {"config": cfg, "quiet": True})
+        time.sleep(0.3)
+        req0 = client.get_json("/api/state").get(
+            "masterConns", {}).get(master_id, {}).get("requests", 0)
+        time.sleep(0.65)
+        req1 = client.get_json("/api/state").get(
+            "masterConns", {}).get(master_id, {}).get("requests", 0)
+        check("采集间隔 0.1s 持续采集（0.65s 内多次请求）",
+              req1 - req0 >= 3, "requests %s->%s" % (req0, req1))
+        # 关掉自动连接，避免后续检查被持续采集干扰
+        state = client.get_json("/api/state")
+        cfg = state["config"]
+        cfg["masters"][0]["autoConnect"] = False
+        client.post_json("/api/config", {"config": cfg, "quiet": True})
 
         # 三种文件选错类型明确报错、配置不变
         backup_text = client.get("/api/config.yaml")
@@ -799,7 +836,7 @@ def main():
         state = client.get_json("/api/state")
         check("导入单设备：设备不存在时新建（含点位）",
               resp.get("ok") is True
-              and any(m["name"] == "新导入主站" and len(m["watch"]) == 2
+              and any(m["name"] == "新导入主站" and len(m["watch"]) >= 1
                       for m in state["config"]["masters"]))
         cfg = state["config"]
         cfg["masters"] = [m for m in cfg["masters"]

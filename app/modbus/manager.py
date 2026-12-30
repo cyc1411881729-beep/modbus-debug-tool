@@ -32,6 +32,7 @@ class Manager:
         self.config_path = config_path
         self.lock = threading.RLock()
         self.config = None
+        self.config_rev = 0  # 配置修订号：前端用它拒绝 SSE 旧状态覆盖新配置
         self.slaves = {}
         self.port_servers = {}
         self.port_errors = {}
@@ -190,6 +191,7 @@ class Manager:
                     srv.start()
             self.slaves = new_slaves
             self.config = cfg
+            self.config_rev += 1
             # 主站长连接：关掉已删除/参数已变的连接，其余保持不断开
             from .master import sync_auto_poll, sync_pool
             sync_pool(cfg["masters"])
@@ -275,6 +277,7 @@ class Manager:
                 "running": self.running,
                 "pausedSlaves": sorted(self.paused_slaves),
                 "config": self.config,
+                "configRev": self.config_rev,
                 "values": values,
                 "times": times,
                 "masterTimes": point_times_snapshot(),
