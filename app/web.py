@@ -25,6 +25,7 @@ def slave_template_yaml(unit_id, port):
         "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU，both=同一端口同时支持两种（自动识别）\n"
         "# area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
         "# behavior: static 固定，或 {kind: increment, interval_sec: 5, step: 1, min: 0, max: 100} 自增（还有 decrement/random/toggle/sine）\n"
+        "# counts 只是地址范围（默认点位为空，只有 points 里写的才有）；rtu_crc_check 是否校验 RTU 的 CRC（默认 true）\n"
     )
     return header + yaml_dump({"device": {
         "type": "slave",
@@ -32,7 +33,8 @@ def slave_template_yaml(unit_id, port):
         "unit_id": unit_id,
         "port": port,
         "protocol": "tcp",
-        "counts": {"coil": 24, "discrete": 16, "holding": 1000, "input": 100},
+        "rtu_crc_check": True,
+        "counts": {"coil": 0, "discrete": 0, "holding": 0, "input": 0},
         "points": [
             {"area": "coil", "address": 0, "name": "电机启动", "value": 1,
              "writable": True, "behavior": "static"},
@@ -48,23 +50,22 @@ def slave_template_yaml(unit_id, port):
 def master_template_yaml(port=502):
     header = (
         "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
-        "# host/port/unit_id 是要连接的从站地址；protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU\n"
-        "# scan 是四区扫描范围；poll_interval_ms 开始轮询间隔（默认 0）；watch 是点位设置（名称/小数点/单位/各自间隔，点位没设按开始间隔，都为 0 不轮询）\n"
-        "# watch 还可设 decimals 小数点（显示=原始/10^decimals，如 250 显示 25.0）和 unit 单位\n"
+        "# host/port 是要连接的地址；主站设备不填 Unit ID，站号在点位上（界面显示 1!40011）\n"
+        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；poll_interval_ms 轮询间隔 ms（默认 0=只轮询一次）\n"
+        "# watch 是点位（默认空，只有写了的才有）：unit_id 站号，address 协议地址（0 起，也可写 \"1!40011\"），\n"
+        "# 点位 poll_interval_ms 没设/为 0 按设备间隔，都为 0 只轮询一次；decimals 小数点；unit 工程单位\n"
     )
     return header + yaml_dump({"device": {
         "type": "master",
         "name": "新主站",
         "host": "127.0.0.1",
         "port": port,
-        "unit_id": 1,
+        "default_unit_id": 1,
         "protocol": "tcp",
         "timeout_sec": 3,
         "poll_interval_ms": 0,
-        "scan": {"coil": {"start": 0, "count": 24}, "discrete": {"start": 0, "count": 16},
-                 "holding": {"start": 0, "count": 20}, "input": {"start": 0, "count": 20}},
-        "watch": [{"area": "holding", "address": 10, "name": "产量计数器", "poll_interval_ms": 0,
-                   "decimals": 0, "unit": ""}],
+        "watch": [{"area": "holding", "unit_id": 1, "address": 10, "name": "产量计数器",
+                   "poll_interval_ms": 0, "decimals": 0, "unit": ""}],
     }})
 
 
@@ -150,6 +151,7 @@ def create_app(manager):
         conn: dict[str, Any]
         area: str
         addresses: list[int] = []
+        points: list[dict[str, Any]] = []  # [{unitId, address}]，点位带站号
         poll: bool = False
 
     class MasterWriteRequest(BaseModel):
@@ -195,10 +197,10 @@ def create_app(manager):
     def api_state():
         return manager.state()
 
-    @app.get("/api/config.yaml", summary="导出整份配置 YAML（每台设备含四区全部点位）")
+    @app.get("/api/config.yaml", summary="导出整份配置 YAML（只含配置里实际存在的点位）")
     def api_config_yaml():
         return PlainTextResponse(
-            config_to_yaml(manager.config, expand_points=True),
+            config_to_yaml(manager.config),
             media_type="text/yaml; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="modbus_config.yaml"'})
 
@@ -277,8 +279,11 @@ def create_app(manager):
         if req.area not in AREAS:
             raise ValueError("area 只能是 coil / discrete / holding / input。")
         # 先整文件严格解析校验，非法直接报错、不写配置
-        entries, areas = parse_master_points_yaml_full(req.yaml,
-                                                       default_area=req.area)
+        current_master = next((m for m in manager.config["masters"]
+                               if m["id"] == master_id), None)
+        entries, areas = parse_master_points_yaml_full(
+            req.yaml, default_area=req.area,
+            default_unit=(current_master or {}).get("defaultUnitId", 1))
         with manager.lock:
             current = json.loads(json.dumps(manager.config))
             master = next((m for m in current["masters"] if m["id"] == master_id), None)
@@ -287,13 +292,14 @@ def create_app(manager):
             # 替换语义：文件涉及的区先删现有全部点位，再以导入文件为准；
             # 文件没涉及的区不动。本区导出文件只含当前区，所以只替换当前区。
             old_in_areas = [w for w in master["watch"] if w["area"] in areas]
-            imported_keys = {(e["area"], e["address"]) for e in entries}
+            imported_keys = {(e["unitId"], e["area"], e["address"]) for e in entries}
             deleted = sum(1 for w in old_in_areas
-                          if (w["area"], w["address"]) not in imported_keys)
-            kept_ids = {(w["area"], w["address"]): w["id"] for w in old_in_areas}
+                          if (w.get("unitId", 1), w["area"], w["address"]) not in imported_keys)
+            kept_ids = {(w.get("unitId", 1), w["area"], w["address"]): w["id"]
+                        for w in old_in_areas}
             master["watch"] = [w for w in master["watch"]
                                if w["area"] not in areas] + [
-                dict(entry, id=kept_ids.get((entry["area"], entry["address"]))
+                dict(entry, id=kept_ids.get((entry["unitId"], entry["area"], entry["address"]))
                      or "watch-" + "".join(
                          random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
                          for _ in range(8)))
@@ -461,8 +467,9 @@ def create_app(manager):
                 # （没写 watch 就是点位清空）。扫描范围不是点位，没写时保留原范围。
                 if "scan" not in req.yaml:
                     master["scan"] = existing["scan"]
-                old_keys = {(w["area"], w["address"]) for w in existing["watch"]}
-                deleted = len(old_keys - {(w["area"], w["address"])
+                old_keys = {(w.get("unitId", 1), w["area"], w["address"])
+                            for w in existing["watch"]}
+                deleted = len(old_keys - {(w.get("unitId", 1), w["area"], w["address"])
                                            for w in master["watch"]})
                 current["masters"] = [master if m["id"] == master["id"] else m
                                       for m in current["masters"]]
@@ -473,11 +480,10 @@ def create_app(manager):
             current["ui"]["masterId"] = master["id"]
             cfg, warnings = manager.apply_config(current, quiet=True)
             counts, summary = point_counts(master["watch"])
-            log("config", "%s主站设备「%s」连接 %s:%d Unit %d（YAML，点位以导入为准：%s，"
+            log("config", "%s主站设备「%s」连接 %s:%d（YAML，点位以导入为准：%s，"
                 "删除旧点位 %d 个）"
                 % ("已按 YAML 保存" if existing else "已添加", master["name"],
-                   master["host"], master["port"], master["unitId"],
-                   summary, deleted),
+                   master["host"], master["port"], summary, deleted),
                 master_id=master["id"], port=master["port"])
             return {"ok": True, "config": cfg, "warnings": warnings,
                     "deviceType": "master", "deviceId": master["id"],
@@ -562,9 +568,9 @@ def create_app(manager):
         return master_scan(req.conn, req.area, req.start, req.count, poll=req.poll)
 
     @app.post("/api/master/read-points",
-              summary="主站调试：一次请求读多个点位（同间隔轮询合并）")
+              summary="主站调试：一次读多个点位（同间隔同 Unit 合并，points 带站号）")
     def api_master_read_points(req: MasterReadPointsRequest):
-        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll)
+        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll, points=req.points)
 
     @app.post("/api/master/write", summary="主站调试：写线圈/保持寄存器")
     def api_master_write(req: MasterWriteRequest):

@@ -20,6 +20,7 @@ var S = {
   uiInit: false, saveTimer: null, cfgDirty: false
 };
 var pollDueGroups = {};  // 轮询按间隔分组：key=有效间隔ms，value=下一次到期时间
+var pollOnceDone = {};   // 只轮询一次的点位 id -> 已读完（间隔为 0 的点位）
 var pollInFlight = {};
 var writeFeedbackTimers = {};
 function $(id) { return document.getElementById(id); }
@@ -37,6 +38,28 @@ function isEditingIn(el) {
   return tag === "input" || tag === "textarea" || tag === "select";
 }
 function refAddr(area, addr) { var r = String(AREA[area].ref + addr); while (r.length < 5) r = "0" + r; return r; }
+function pointRef(area, unitId, addr) { return unitId + "!" + refAddr(area, addr); }
+// 解析 "1!10001"（Unit!参考地址）或纯协议地址，返回 {unitId, address} 或 null。
+// 参考地址按区换算：离散 10001->0、输入 30001->0、保持 40001->0、线圈 00001->0；
+// 不在参考范围的按协议地址。unitField 是单独填的站号（没写 ! 时用它）。
+function parseUnitAddress(area, text, unitField) {
+  text = String(text == null ? "" : text).trim();
+  var m = /^(\d{1,3})\s*!\s*(\d{1,5})$/.exec(text);
+  if (m) {
+    var unit = Number(m[1]), addr = Number(m[2]), base = AREA[area].ref;
+    if (area === "coil") {
+      if ((m[2].length >= 5 || addr >= 1000) && addr >= 1 && addr <= 9999) addr = addr - 1;
+    } else if (addr >= base && addr <= base + 9999) addr = addr - base;
+    return {unitId: unit, address: addr};
+  }
+  if (/^\d{1,5}$/.test(text)) return {unitId: unitField, address: Number(text)};
+  return null;
+}
+function connWithUnit(master, unitId) {
+  var conn = clone(master);
+  conn.unitId = unitId;
+  return conn;
+}
 function protocolLabel(p) { return p === "both" ? "TCP+RTU 双协议（自动识别）" : p === "rtu" ? "TCP 转 RTU（RTU over TCP）" : "标准 Modbus TCP"; }
 function areaCount(slave, area) { return slave[AREA[area].countKey]; }
 function behaviorLabel(b) {
@@ -98,12 +121,12 @@ function readTimeHtml(entry) {
 function slavePointTimes(slaveId, area, addr) {
   return S.times[slaveId + ":" + area + ":" + addr] || {};
 }
-function masterPointTimes(master, area, addr) {
-  return S.masterTimes[master.id + ":" + area + ":" + addr] || {};
+function masterPointTimes(master, area, unitId, addr) {
+  return S.masterTimes[master.id + ":" + area + ":" + unitId + ":" + addr] || {};
 }
-function markMasterPointTime(master, area, addr, kind) {
+function markMasterPointTime(master, area, unitId, addr, kind) {
   if (!master) return;
-  var k = master.id + ":" + area + ":" + addr;
+  var k = master.id + ":" + area + ":" + unitId + ":" + addr;
   var entry = S.masterTimes[k] || {modified: null, read: null};
   entry[kind] = Date.now() / 1000;
   S.masterTimes[k] = entry;
@@ -187,7 +210,7 @@ function renderSlaveTabs() {
     html += '<button type="button" class="' + (active ? "btn-active" : "btn") +
       '" aria-pressed="' + active + '" data-action="select-master-device" data-id="' + esc(m.id) + '">' +
       "主站 · " + esc(m.name) + ' <span class="mono" style="font-size:12px;opacity:.8">' + esc(m.host) + ":" + m.port +
-      " U" + m.unitId + " " + (m.protocol === "rtu" ? "RTU" : "TCP") + "</span></button>";
+      " " + (m.protocol === "rtu" ? "RTU" : "TCP") + "</span></button>";
   });
   html += '<button type="button" class="btn-primary" data-action="add-device">＋ 添加设备</button>';
   $("slaveTabs").innerHTML = html;
@@ -211,20 +234,20 @@ function renderSlaveCard() {
     $("deviceCard").innerHTML =
       '<div class="flexwrap" style="gap:8px 16px">' +
       '<span style="font-weight:700">主站 · ' + esc(m.name) + "</span>" +
-      '<span class="mono" style="font-size:14px">连接 ' + esc(m.host) + ":" + m.port + " · Unit ID " + m.unitId + "</span>" +
-      '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 轮询 " + m.pollIntervalMs + "ms</span>" +
+      '<span class="mono" style="font-size:14px">连接 ' + esc(m.host) + ":" + m.port + "</span>" +
+      '<span class="meta">' + protocolLabel(m.protocol) + " · 超时 " + m.timeoutSec + "s · 轮询间隔 " +
+      m.pollIntervalMs + "ms" + (m.pollIntervalMs ? "" : "（只轮询一次）") + " · 站号在点位上（1!10001）</span>" +
       connBadgeHtml(m) +
       '<span style="margin-left:auto" class="flexwrap">' +
       masterConnToggleHtml(m) +
-      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '" title="只导出这台主站设备，含全部四个区的全部点位（与当前选中的区无关）">导出本设备 YAML（含点位）</button>' +
+      '<button type="button" class="btn" data-action="export-device" data-type="master" data-id="' + esc(m.id) + '" title="只导出这台主站设备，含配置里四个区的点位（与当前选中的区无关）">导出本设备 YAML（含点位）</button>' +
       '<button type="button" class="btn" data-action="edit-master-yaml">编辑设备</button></span></div>' +
       '<div class="area-grid">' + AREAS.map(function (a) {
-        var range = m.scan[a];
         var watched = m.watch.filter(function (w) { return w.area === a; }).length;
         return '<button type="button" class="area-btn" aria-pressed="' + (S.area === a) +
           '" data-action="select-area" data-area="' + a + '"><b>' + AREA[a].label + "</b>" +
-          "<span>扫 " + range.start + " 起 " + range.count + " 点 · " + AREA[a].readFc + "</span>" +
-          "<span>已设置 " + watched + "</span></button>";
+          "<span>" + AREA[a].readFc + " · 参考地址 " + refAddr(a, 0) + " 起</span>" +
+          "<span>点位 " + watched + " 个</span></button>";
       }).join("") + "</div>";
     return;
   }
@@ -233,14 +256,15 @@ function renderSlaveCard() {
   var html = '<div class="flexwrap" style="gap:8px 16px">' +
     '<span style="font-weight:700"><span class="led' + (S.running && S.pausedSlaves.indexOf(slave.id) < 0 ? " led-on" : "") + '"></span> ' + esc(slave.name) + "</span>" +
     '<span class="mono" style="font-size:14px">Unit ID ' + slave.unitId + " · TCP 端口 " + slave.port + "</span>" +
-    '<span class="meta">' + protocolLabel(slave.protocol) + " · 主站连接：电脑的局域网 IP : " + slave.port + "，站号填 " + slave.unitId + "</span>" +
+    '<span class="meta">' + protocolLabel(slave.protocol) + " · 主站连接：电脑的局域网 IP : " + slave.port + "，站号填 " + slave.unitId +
+    (slave.protocol === "tcp" ? "" : " · RTU CRC 校验" + (slave.rtuCrcCheck === false ? "关（CRC 不对也应答）" : "开")) + "</span>" +
     '<button type="button" class="btn" aria-expanded="' + S.showConns + '" data-action="toggle-conns">在线 ' +
     ((S.slaveConns[slave.id] || []).length) + " 个连接 " + (S.showConns ? "▾" : "▸") + "</button>" +
     '<span style="margin-left:auto" class="flexwrap">' +
     '<button type="button" class="' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "btn-primary" : "btn") +
     '" data-action="pause-slave">' + (S.pausedSlaves.indexOf(slave.id) >= 0 ? "▶ 继续模拟" : "⏸ 暂停模拟") + "</button>" +
     '<button type="button" class="btn" data-action="reset-values">重置数值</button>' +
-    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '" title="只导出这台从站设备，含全部四个区的全部点位（与当前选中的区无关）">导出本设备 YAML（含点位）</button>' +
+    '<button type="button" class="btn" data-action="export-device" data-type="slave" data-id="' + esc(slave.id) + '" title="只导出这台从站设备，含配置里四个区的点位（与当前选中的区无关）">导出本设备 YAML（含点位）</button>' +
     '<button type="button" class="btn" data-action="edit-slave">编辑设备</button></span></div>';
   if (slave.port < 1024) {
     html += '<p class="warn-text">提示：' + slave.port + " 是特权端口，Linux/macOS 上运行可能要 sudo，或者把端口改成 1502 这类高端口（主站那边也要改一致）。</p>";
@@ -266,8 +290,8 @@ function renderSlaveCard() {
     var defined = S.cfg.points.filter(function (p) { return p.slaveId === slave.id && p.area === a; }).length;
     html += '<button type="button" class="area-btn" aria-pressed="' + (S.area === a) +
       '" data-action="select-area" data-area="' + a + '"><b>' + AREA[a].label + "</b>" +
-      "<span>" + areaCount(slave, a) + " 点 · " + AREA[a].readFc + "</span>" +
-      "<span>已定义 " + defined + "</span></button>";
+      "<span>" + AREA[a].readFc + " · 地址范围 0~" + Math.max(0, areaCount(slave, a) - 1) + "</span>" +
+      "<span>点位 " + defined + " 个</span></button>";
   });
   html += "</div>";
   $("deviceCard").innerHTML = html;
@@ -343,22 +367,26 @@ function renderPoints() {
   var area = S.area;
   var count = areaCount(slave, area);
   $("pointsTitle").innerHTML = AREA[area].label +
-    ' <span class="mono meta" style="font-size:14px;font-weight:400">地址 0~' + Math.max(0, count - 1) +
-    "（" + refAddr(area, 0) + " 起）</span>";
+    ' <span class="mono meta" style="font-size:14px;font-weight:400">地址范围 0~' + Math.max(0, count - 1) +
+    "（" + refAddr(area, 0) + " 起）· 只显示配置里定义的点位</span>";
   $("pointsHint").textContent = (AREA[area].bit
     ? "点卡片按钮切换 ON/OFF（本地模拟改值）；带「只读」的点位，主站用 FC05/15 写会被拒绝。"
     : "数值会按行为自动变化；卡片里可直接改值。带「只读」的寄存器，主站用 FC06/16 写会被拒绝。") +
     "读取时间显示在状态后面（最后被主站读到），卡片下方是修改时间（值变化/被写入）。";
   var q = S.search.trim();
   var html = "";
+  // 默认点位为空：只显示配置里实际定义的点位，不按 counts 范围生成卡片
+  var defined = S.cfg.points.filter(function (pt) {
+    return pt.slaveId === slave.id && pt.area === area;
+  }).sort(function (a, b) { return a.address - b.address; });
   if (q) {
-    var results = S.cfg.points.filter(function (p) {
-      return p.slaveId === slave.id && (p.name.indexOf(q) >= 0 || String(p.address) === q);
+    var results = S.cfg.points.filter(function (pt) {
+      return pt.slaveId === slave.id && (pt.name.indexOf(q) >= 0 || String(pt.address) === q);
     }).sort(function (a, b) { return a.area.localeCompare(b.area) || a.address - b.address; });
     if (!results.length) html = '<p class="empty">没找到匹配的已定义点位。</p>';
     else {
       html += '<div class="point-grid">';
-      results.forEach(function (p) { html += pointCardHtml(p, true); });
+      results.forEach(function (pt) { html += pointCardHtml(pt, true); });
       html += "</div>";
     }
     $("pointsBody").innerHTML = html;
@@ -366,16 +394,17 @@ function renderPoints() {
     return;
   }
   var pageSize = 10;
-  if (S.rangeStart >= count && count > 0) S.rangeStart = 0;
-  var addrs = [];
-  for (var i = 0; i < pageSize; i++) if (S.rangeStart + i < count) addrs.push(S.rangeStart + i);
-  if (count === 0) {
-    html += '<p class="empty">这个区数量是 0，在「编辑设备」里改四区数量，或新增点位时会自动扩。</p>';
+  if (S.rangeStart >= defined.length && defined.length > 0) S.rangeStart = 0;
+  if (!defined.length) {
+    html += '<p class="empty">这个区还没有点位。点右上角「＋ 新增点位」添加，或用下面的批量添加；' +
+      "只有配置里有的点位才会显示和导出。</p>";
   } else {
     html += '<div class="point-grid">';
-    addrs.forEach(function (addr) { html += slavePointCardHtml(slave, area, addr, false); });
+    defined.slice(S.rangeStart, S.rangeStart + pageSize).forEach(function (pt) {
+      html += slavePointCardHtml(slave, area, pt.address, false);
+    });
     html += "</div>";
-    if (count > pageSize) html += pagerHtml(count, pageSize, "slave");
+    if (defined.length > pageSize) html += pagerHtml(defined.length, pageSize, "slave");
   }
   $("pointsBody").innerHTML = html;
   renderBatch();
@@ -400,27 +429,21 @@ function renderBatch() {
     '<button type="button" class="btn" data-action="batch-close">取消</button></div></form>';
 }
 
-function watchAt(master, area, addr) {
+function watchAt(master, area, unitId, addr) {
   for (var i = 0; i < master.watch.length; i++) {
-    if (master.watch[i].area === area && master.watch[i].address === addr) return master.watch[i];
+    var w = master.watch[i];
+    if (w.area === area && (w.unitId || 1) === unitId && w.address === addr) return w;
   }
   return null;
 }
-// 导出点位数和卡片一致：主站=扫描范围内每个地址+范围外已设置点位，
-// 从站=四区数量范围内每个地址+范围外已定义点位（不是只数已设置/已定义的）
+// 点位数和卡片/导出一致：只数配置里实际存在的点位，默认点位为空
 function masterAreaPointCount(master, area) {
-  var range = master.scan[area];
-  var outside = master.watch.filter(function (w) {
-    return w.area === area && (w.address < range.start || w.address >= range.start + range.count);
-  }).length;
-  return range.count + outside;
+  return master.watch.filter(function (w) { return w.area === area; }).length;
 }
 function slaveAreaPointCount(slave, area) {
-  var count = areaCount(slave, area);
-  var outside = S.cfg.points.filter(function (pt) {
-    return pt.slaveId === slave.id && pt.area === area && pt.address >= count;
+  return S.cfg.points.filter(function (pt) {
+    return pt.slaveId === slave.id && pt.area === area;
   }).length;
-  return count + outside;
 }
 function devicePointCountsText(dtype, device) {
   return AREAS.map(function (a) {
@@ -445,25 +468,29 @@ function connBadgeHtml(master) {
   if (c.state === "reconnecting") return '<span class="conn-badge retry">长连接 · 重连中</span>';
   return '<span class="conn-badge">长连接 · 已断开</span>';
 }
-function masterPointValue(master, area, addr) {
-  var pv = S.pointValues[area + ":" + addr];
+function masterPointValue(master, w) {
+  var pv = S.pointValues[w.area + ":" + (w.unitId || 1) + ":" + w.address];
   if (pv) return pv;
-  var res = S.scanResults[area];
-  if (res && !res.error && addr >= res.start && addr < res.start + res.values.length) {
-    return {value: res.values[addr - res.start]};
-  }
-  var w = watchAt(master, area, addr);
-  var wv = w ? S.watchValues[w.id] : null;
+  var wv = S.watchValues[w.id];
   if (wv && !wv.error) return {value: wv.value};
   if (wv && wv.error) return {error: wv.error};
-  if (res && res.error && addr >= res.start && addr < res.start + master.scan[area].count) return {error: res.error};
+  var res = S.scanResults[w.area];
+  if (res && res.unitId === (w.unitId || 1) && !res.error &&
+      w.address >= res.start && w.address < res.start + res.values.length) {
+    return {value: res.values[w.address - res.start]};
+  }
   return null;
 }
-function writeFeedbackKey(master, area, addr) { return master.id + ":" + area + ":" + addr; }
-function pollCountdownText(master, area, addr) {
-  var w = watchAt(master, area, addr);
+function writeFeedbackKey(master, area, unitId, addr) {
+  return master.id + ":" + area + ":" + unitId + ":" + addr;
+}
+function pollCountdownText(master, w) {
   var interval = effectiveInterval(master, w);
-  if (!interval) return "不轮询";
+  if (!interval) {
+    // 间隔 0 = 只轮询一次：开始轮询时读一遍就停
+    if (pollOnceDone[w.id]) return "已只轮询一次";
+    return S.polling ? "只轮询一次…" : "只轮询一次（间隔 0）";
+  }
   var intervalText = interval >= 1000
     ? (Math.round(interval / 100) / 10) + "s" : interval + "ms";
   if (!S.polling) return "未开始轮询 · 间隔 " + intervalText;
@@ -479,35 +506,38 @@ function updatePollCountdowns() {
   var master = curMaster();
   if (!master) return;
   document.querySelectorAll("[data-poll-countdown]").forEach(function (el) {
-    var text = pollCountdownText(master, el.getAttribute("data-area"),
-      Number(el.getAttribute("data-addr")));
+    var w = watchAt(master, el.getAttribute("data-area"),
+      Number(el.getAttribute("data-unit")), Number(el.getAttribute("data-addr")));
+    if (!w) return;
+    var text = pollCountdownText(master, w);
     if (el.textContent !== text) el.textContent = text;
   });
 }
-function masterPointCardHtml(master, area, addr, outside) {
-  var w = watchAt(master, area, addr);
-  var local = localPointForMaster(master, area, addr);
-  var name = w && w.name ? w.name : (local && local.name ? local.name : "点位 " + addr);
-  var got = masterPointValue(master, area, addr);
+function masterPointCardHtml(master, w) {
+  var area = w.area, addr = w.address, unitId = w.unitId || 1;
+  var local = localPointForMaster(master, area, unitId, addr);
+  var name = w.name ? w.name : (local && local.name ? local.name : "点位 " + addr);
+  var got = masterPointValue(master, w);
   var bit = AREA[area].bit;
-  var fb = S.writeFeedback[writeFeedbackKey(master, area, addr)];
+  var fb = S.writeFeedback[writeFeedbackKey(master, area, unitId, addr)];
   var pending = !!(fb && fb.state === "pending");
-  var html = '<div class="point-card master-point-card" data-master-point="' + area + ":" + addr +
-    '" data-outside="' + (outside ? "1" : "") + '">' +
+  var html = '<div class="point-card master-point-card" data-master-point="' +
+    area + ":" + unitId + ":" + addr + '">' +
     '<div class="pc-head">' + (bit ? '<span class="led' + (got && !got.error && got.value ? " led-on" : "") + '"></span>' : "") +
-    '<span class="pc-title" title="' + esc(name) + '">' + esc(name) + "（" + refAddr(area, addr) + "）</span>" +
-    (outside ? '<span class="badge-beh">范围外</span>' : "") +
+    '<span class="pc-title" title="' + esc(name) + " · 协议地址 " + addr + '">' + esc(name) +
+    "（" + pointRef(area, unitId, addr) + "）</span>" +
     '<button type="button" class="pc-edit" data-action="edit-master-point" data-area="' + area +
-    '" data-addr="' + addr + '" aria-label="编辑' + AREA[area].label + " " + addr + ' 的全部设置">编辑</button></div>';
+    '" data-unit="' + unitId + '" data-addr="' + addr +
+    '" aria-label="编辑' + AREA[area].label + " " + pointRef(area, unitId, addr) + ' 的全部设置">编辑</button></div>';
   if (bit) {
     html += '<div class="pc-value"><span class="led' + (got && !got.error && got.value ? " led-on" : "") + '"></span>' +
       '<span class="mono" style="font-weight:700;font-size:18px">' +
       (got ? (got.error ? "—" : got.value ? "ON" : "OFF") : "未读") + "</span>" +
-      readTimeHtml(masterPointTimes(master, area, addr)) + "</div>";
+      readTimeHtml(masterPointTimes(master, area, unitId, addr)) + "</div>";
     if (AREA[area].writable) {
       var curBit = got && !got.error && got.value ? 1 : 0;
-      html += '<form data-form="scan-write-coil" data-addr="' + addr + '" class="pc-controls">' +
-        '<select name="wv" aria-label="写入线圈 ' + addr + ' 的值" class="small-input" style="width:88px;padding:6px 8px" ' +
+      html += '<form data-form="scan-write-coil" data-unit="' + unitId + '" data-addr="' + addr + '" class="pc-controls">' +
+        '<select name="wv" aria-label="写入线圈 ' + pointRef(area, unitId, addr) + ' 的值" class="small-input" style="width:88px;padding:6px 8px" ' +
         'data-setting="write-value"' + (pending ? " disabled" : "") + ">" +
         '<option value="1"' + (curBit ? " selected" : "") + ">ON</option>" +
         '<option value="0"' + (curBit ? "" : " selected") + ">OFF</option></select>" +
@@ -519,15 +549,16 @@ function masterPointCardHtml(master, area, addr, outside) {
     var dec = pointDecimals(w);
     html += '<div class="pc-value"><span class="bigval">' +
       (got ? (got.error ? "—" : fmtScaled(got.value, w)) : "未读") + "</span>" +
-      (w && w.unit ? '<span class="meta">' + esc(w.unit) + "</span>" : "") +
+      (w.unit ? '<span class="meta">' + esc(w.unit) + "</span>" : "") +
       (got && !got.error && dec ? '<span class="mono meta" style="font-size:12px">原始 ' + got.value + "</span>" : "") +
       (hex ? '<span class="mono meta" style="font-size:12px">0x' + hex + "</span>" : "") +
-      readTimeHtml(masterPointTimes(master, area, addr)) + "</div>";
+      readTimeHtml(masterPointTimes(master, area, unitId, addr)) + "</div>";
     if (AREA[area].writable) {
-      html += '<form data-form="scan-write-holding" data-addr="' + addr + '" data-decimals="' + dec + '" class="pc-controls">' +
+      html += '<form data-form="scan-write-holding" data-unit="' + unitId + '" data-addr="' + addr +
+        '" data-decimals="' + dec + '" class="pc-controls">' +
         '<input name="wv" type="number" step="' + (dec ? Math.pow(10, -dec) : 1) + '" value="' +
         (got && !got.error ? fmtScaled(got.value, w) : 0) +
-        '" aria-label="写入保持寄存器 ' + addr + ' 的值' + (dec ? "（按小数点 " + dec + " 位换算）" : "") +
+        '" aria-label="写入保持寄存器 ' + pointRef(area, unitId, addr) + ' 的值' + (dec ? "（按小数点 " + dec + " 位换算）" : "") +
         '" class="small-input" style="width:96px;padding:6px 8px" data-setting="write-value"' +
         (pending ? " disabled" : "") + ">" +
         '<button type="submit" class="btn"' + (pending ? " disabled" : "") + ">修改</button></form>";
@@ -538,29 +569,31 @@ function masterPointCardHtml(master, area, addr, outside) {
   }
   if (fb) {
     html += '<p class="pc-feedback pc-feedback-' + fb.state + '" data-write-feedback="' +
-      esc(writeFeedbackKey(master, area, addr)) + '" role="status">' + esc(fb.text) + "</p>";
+      esc(writeFeedbackKey(master, area, unitId, addr)) + '" role="status">' + esc(fb.text) + "</p>";
   } else if (got && got.error) {
     html += '<p class="error-text">读取异常：' + esc(got.error) + "</p>";
   }
-  html += '<div class="pc-poll"><span data-poll-countdown data-area="' + area + '" data-addr="' + addr + '">' +
-    esc(pollCountdownText(master, area, addr)) + "</span>" +
+  html += '<div class="pc-poll"><span data-poll-countdown data-area="' + area +
+    '" data-unit="' + unitId + '" data-addr="' + addr + '">' +
+    esc(pollCountdownText(master, w)) + "</span>" +
     '<button type="button" class="btn pc-read" data-action="point-read" data-area="' + area +
-    '" data-addr="' + addr + '">读一次</button></div>' +
-    pointTimesHtml(masterPointTimes(master, area, addr)) + "</div>";
+    '" data-unit="' + unitId + '" data-addr="' + addr + '">读一次</button></div>' +
+    pointTimesHtml(masterPointTimes(master, area, unitId, addr)) + "</div>";
   return html;
 }
-function refreshMasterPointCard(area, addr) {
+function refreshMasterPointCard(area, unitId, addr) {
   var master = curMaster();
   if (!master || S.deviceKind !== "master") return;
-  var el = document.querySelector('[data-master-point="' + area + ":" + addr + '"]');
-  if (el) {
-    el.outerHTML = masterPointCardHtml(master, area, addr, el.getAttribute("data-outside") === "1");
+  var w = watchAt(master, area, unitId, addr);
+  var el = document.querySelector('[data-master-point="' + area + ":" + unitId + ":" + addr + '"]');
+  if (el && w) {
+    el.outerHTML = masterPointCardHtml(master, w);
   } else {
     renderMaster();
   }
 }
-function setWriteFeedback(master, area, addr, fb) {
-  var key = writeFeedbackKey(master, area, addr);
+function setWriteFeedback(master, area, unitId, addr, fb) {
+  var key = writeFeedbackKey(master, area, unitId, addr);
   if (writeFeedbackTimers[key]) { clearTimeout(writeFeedbackTimers[key]); delete writeFeedbackTimers[key]; }
   if (!fb) { delete S.writeFeedback[key]; return; }
   S.writeFeedback[key] = fb;
@@ -587,13 +620,14 @@ function renderMaster() {
   var area = S.area;
   var exportBtn = $("btnExportMasterPoints");
   if (exportBtn) {
-    exportBtn.title = "只导出主站「" + master.name + "」" + AREA[area].label + "区的全部 " +
+    exportBtn.title = "只导出主站「" + master.name + "」" + AREA[area].label + "区配置里的 " +
       masterAreaPointCount(master, area) + " 个点位";
   }
   var range = master.scan[area];
   var res = S.scanResults[area];
+  if (S.scanUnit === undefined || S.scanUnit === null) S.scanUnit = master.defaultUnitId || 1;
   var html = '<div class="flexwrap" style="align-items:flex-end">' +
-    '<label><span class="label">开始轮询间隔 ms（0=只按点位）</span>' +
+    '<label><span class="label">开始轮询间隔 ms（0=只轮询一次）</span>' +
     '<input type="number" min="0" max="3600000" step="100" value="' + master.pollIntervalMs +
     '" aria-label="开始轮询间隔毫秒" class="small-input" style="width:112px" data-setting="poll-interval"></label>' +
     '<button type="button" class="' + (S.polling ? "btn" : "btn-primary") + '" aria-pressed="' + S.polling +
@@ -602,34 +636,37 @@ function renderMaster() {
     '<div class="scan-area"><div class="flexwrap" style="align-items:flex-end">' +
     '<span style="font-weight:700;padding-bottom:8px">' + AREA[area].label +
     ' <span class="mono meta" style="font-size:12px;font-weight:400">' + AREA[area].readFc + " · " + refAddr(area, 0) + " 起</span></span>" +
+    '<label><span class="label">扫描 Unit ID</span><input type="number" min="0" max="247" value="' + S.scanUnit +
+    '" aria-label="扫描站号" class="small-input" style="width:80px" data-setting="scan-unit"></label>' +
     '<label><span class="label">起始地址</span><input type="number" min="0" max="65535" value="' + range.start +
     '" aria-label="' + AREA[area].label + '扫描起始地址" class="small-input" data-setting="scan-start" data-area="' + area + '"></label>' +
     '<label><span class="label">扫描数量</span><input type="number" min="1" max="' + (AREA[area].bit ? 2000 : 125) +
     '" value="' + range.count + '" aria-label="' + AREA[area].label + '扫描数量" class="small-input" data-setting="scan-count" data-area="' + area + '"></label>' +
-    '<button type="button" class="btn-primary" data-action="scan-area" data-area="' + area + '">扫描' + AREA[area].label + "</button>" +
+    '<button type="button" class="btn" data-action="scan-area" data-area="' + area + '">扫描' + AREA[area].label + "</button>" +
     (res && !res.error
-      ? '<span class="meta" style="font-size:12px;padding-bottom:8px">' + esc(res.atText || "") + " 读到 " + res.values.length + " 点</span>"
+      ? '<span class="meta" style="font-size:12px;padding-bottom:8px">' + esc(res.atText || "") +
+        " Unit " + res.unitId + " 读到 " + res.values.length + " 点</span>"
       : "") +
-    '</div><p class="desc">' + (AREA[area].writable
-      ? "卡片显示名称（参考地址）、值和单位；点「编辑」设置该点位的名称/小数点/单位/轮询间隔。输入框点「修改」后等设备回复，回复正常才改变状态，异常会在卡片内提示。读取时间在状态后面，卡片下方是下一次轮询倒计时和修改时间。"
-      : "只读区：卡片显示名称（参考地址）和值；点「编辑」设置名称/小数点/单位/轮询间隔。读取时间在状态后面，卡片下方是下一次轮询倒计时和修改时间。") + "</p>";
+    '</div><p class="desc">扫描只是临时读一段地址看值，不生成点位。点位默认空：点右上角「＋ 新增点位」添加' +
+    "（地址可填 1!10001 这种 Unit!参考地址），只有配置里有的点位才显示、轮询和导出。" +
+    "轮询间隔 0 = 只轮询一次：点「开始轮询」时全部点位读一遍就停；点位自己设了间隔按自己的持续轮询，" +
+    "没设的按开始轮询间隔。读取时间在状态后面，卡片下方是轮询状态和修改时间。</p>";
   if (res && res.error) html += '<p class="error-text" style="margin-top:8px">' + esc(res.error) + "</p>";
-  var cardAddrs = [];
-  for (var i = 0; i < range.count; i++) cardAddrs.push({addr: range.start + i, outside: false});
-  master.watch.forEach(function (w) {
-    if (w.area === area && (w.address < range.start || w.address >= range.start + range.count)) {
-      cardAddrs.push({addr: w.address, outside: true});
-    }
-  });
+  var cards = master.watch.filter(function (w) { return w.area === area; })
+    .sort(function (a, b) { return (a.unitId || 1) - (b.unitId || 1) || a.address - b.address; });
   var mPageSize = 10;
-  var mPages = Math.max(1, Math.ceil(cardAddrs.length / mPageSize));
+  var mPages = Math.max(1, Math.ceil(cards.length / mPageSize));
   if (S.masterPage >= mPages) S.masterPage = mPages - 1;
   if (S.masterPage < 0) S.masterPage = 0;
-  html += '<div class="point-grid">';
-  cardAddrs.slice(S.masterPage * mPageSize, S.masterPage * mPageSize + mPageSize)
-    .forEach(function (c) { html += masterPointCardHtml(master, area, c.addr, c.outside); });
-  html += "</div>" + (cardAddrs.length > mPageSize ? pagerHtml(cardAddrs.length, mPageSize, "master") : "") +
-    "</div>";
+  if (!cards.length) {
+    html += '<p class="empty">这个区还没有点位。点右上角「＋ 新增点位」添加，如 1!' + refAddr(area, 0) + "。</p>";
+  } else {
+    html += '<div class="point-grid">';
+    cards.slice(S.masterPage * mPageSize, S.masterPage * mPageSize + mPageSize)
+      .forEach(function (w) { html += masterPointCardHtml(master, w); });
+    html += "</div>" + (cards.length > mPageSize ? pagerHtml(cards.length, mPageSize, "master") : "");
+  }
+  html += "</div>";
   var fcOptions = [[1, "FC01 读线圈"], [2, "FC02 读离散输入"], [3, "FC03 读保持寄存器"], [4, "FC04 读输入寄存器"],
     [5, "FC05 写单个线圈"], [6, "FC06 写单个寄存器"], [15, "FC15 写多个线圈"], [16, "FC16 写多个寄存器"]];
   var isRead = S.fc <= 4;
@@ -642,17 +679,19 @@ function renderMaster() {
     fcOptions.map(function (o) {
       return '<option value="' + o[0] + '"' + (S.fc === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
     }).join("") + "</select></label>" +
-    '<label><span class="label">起始地址（0 起）</span><input name="addr" id="masterAddr" type="number" min="0" max="65535" value="' + esc(S.masterAddr) + '" class="input"></label>' +
+    '<label><span class="label">Unit ID（站号）</span><input name="unitId" type="number" min="0" max="247" value="' +
+    (S.fcUnit === undefined || S.fcUnit === null ? (master.defaultUnitId || 1) : S.fcUnit) + '" class="input"></label>' +
+    '<label><span class="label">起始地址（0 起，或 1!40001）</span><input name="addr" id="masterAddr" type="text" value="' + esc(S.masterAddr) + '" class="input"></label>' +
     '<label class="span2"><span class="label">' + valueLabel + '</span><input name="value" id="masterValue" type="text" value="' + esc(S.masterValue) + '" class="input"></label>' +
     '<div style="display:flex;align-items:flex-end"><button type="submit" class="btn-primary" style="width:100%">发送</button></div></form></details>';
   $("masterBody").innerHTML = html;
   renderMasterResult();
 }
-function localPointForMaster(master, area, addr) {
+function localPointForMaster(master, area, unitId, addr) {
   if (["127.0.0.1", "localhost", "::1"].indexOf(String(master.host).toLowerCase()) < 0) return null;
   var slave = null;
-  S.cfg.slaves.forEach(function (s) {
-    if (s.port === master.port && s.unitId === master.unitId) slave = s;
+  S.cfg.slaves.forEach(function (x) {
+    if (x.port === master.port && x.unitId === unitId) slave = x;
   });
   return slave ? pointAt(slave.id, area, addr) : null;
 }
@@ -672,20 +711,25 @@ function nowText() {
 function scanArea(area, fromPoll) {
   var master = curMaster();
   if (!master) return Promise.resolve();
-  var key = "scan:" + area;
+  var unitId = (S.scanUnit === undefined || S.scanUnit === null)
+    ? (master.defaultUnitId || 1) : S.scanUnit;
+  var key = "scan:" + area + ":" + unitId;
   if (pollInFlight[key]) return Promise.resolve();
   pollInFlight[key] = true;
   var range = master.scan[area];
-  return api("/api/master/scan", {conn: master, area: area, start: range.start, count: range.count, poll: !!fromPoll})
+  return api("/api/master/scan", {conn: connWithUnit(master, unitId), area: area,
+      start: range.start, count: range.count, poll: !!fromPoll})
     .then(function (data) {
       S.scanResults[area] = {
-        start: range.start, values: data.values || [],
+        unitId: unitId, start: range.start, values: data.values || [],
         error: data.error ? data.text : "", atText: nowText()
       };
       if (!data.error) {
         (data.values || []).forEach(function (v, i) {
-          markMasterPointTime(master, area, range.start + i, "read");
-          S.pointValues[area + ":" + (range.start + i)] = {value: v};
+          markMasterPointTime(master, area, unitId, range.start + i, "read");
+          S.pointValues[area + ":" + unitId + ":" + (range.start + i)] = {value: v};
+          var w = watchAt(master, area, unitId, range.start + i);
+          if (w) S.watchValues[w.id] = {value: v};
         });
       }
       if (!fromPoll) {
@@ -693,7 +737,7 @@ function scanArea(area, fromPoll) {
       }
     })
     .catch(function (e) {
-      S.scanResults[area] = {start: range.start, values: [], error: e.message, atText: nowText()};
+      S.scanResults[area] = {unitId: unitId, start: range.start, values: [], error: e.message, atText: nowText()};
     })
     .then(function () {
       pollInFlight[key] = false;
@@ -704,24 +748,19 @@ function scanArea(area, fromPoll) {
 function readWatch(w, fromPoll) {
   var master = curMaster();
   if (!master) return Promise.resolve();
+  var unitId = w.unitId || 1;
   var key = "watch:" + w.id;
   if (pollInFlight[key]) return Promise.resolve();
   pollInFlight[key] = true;
-  return api("/api/master/scan", {conn: master, area: w.area, start: w.address, count: 1, poll: !!fromPoll})
+  return api("/api/master/read-points", {conn: master, area: w.area,
+      points: [{unitId: unitId, address: w.address}], poll: !!fromPoll})
     .then(function (data) {
-      S.watchValues[w.id] = data.error
-        ? {error: data.text || "读取失败"}
-        : {value: data.values && data.values.length ? data.values[0] : 0};
-      // 单独读取结果按 区域:地址 存，卡片直接取（不依赖点位设置/扫描范围）
-      S.pointValues[w.area + ":" + w.address] = S.watchValues[w.id];
-      if (!data.error) {
-        markMasterPointTime(master, w.area, w.address, "read");
-        var res = S.scanResults[w.area];
-        if (res && !res.error && w.address >= res.start && w.address < res.start + res.values.length) {
-          res.values[w.address - res.start] = S.watchValues[w.id].value;
-        }
-        var realWatch = watchAt(master, w.area, w.address);
-        if (realWatch) S.watchValues[realWatch.id] = S.watchValues[w.id];
+      var v = data.values ? data.values[unitId + ":" + w.address] : undefined;
+      S.watchValues[w.id] = (data.error || v === undefined)
+        ? {error: data.text || "读取失败"} : {value: v};
+      S.pointValues[w.area + ":" + unitId + ":" + w.address] = S.watchValues[w.id];
+      if (!data.error && v !== undefined) {
+        markMasterPointTime(master, w.area, unitId, w.address, "read");
       }
       if (!fromPoll) {
         S.masterResult = {req: data.requestHex || "—", resp: data.responseHex || "—", text: data.text, error: data.error};
@@ -729,7 +768,7 @@ function readWatch(w, fromPoll) {
     })
     .catch(function (e) {
       S.watchValues[w.id] = {error: e.message};
-      S.pointValues[w.area + ":" + w.address] = S.watchValues[w.id];
+      S.pointValues[w.area + ":" + unitId + ":" + w.address] = S.watchValues[w.id];
     })
     .then(function () {
       pollInFlight[key] = false;
@@ -737,118 +776,95 @@ function readWatch(w, fromPoll) {
       if (!fromPoll) pollLogs();
     });
 }
-function writeCard(area, address, value) {
+function writeCard(area, unitId, address, value) {
   var master = curMaster();
   if (!master) return Promise.resolve();
-  var key = writeFeedbackKey(master, area, address);
+  var key = writeFeedbackKey(master, area, unitId, address);
   var existing = S.writeFeedback[key];
   if (existing && existing.state === "pending") return Promise.resolve();
   // 先只提示「写入中」，不改卡片上的值；等设备回复正常才改变状态
-  setWriteFeedback(master, area, address, {state: "pending", text: "写入中…等待设备回复"});
-  refreshMasterPointCard(area, address);
-  return api("/api/master/write", {conn: master, area: area, address: address, value: value})
+  setWriteFeedback(master, area, unitId, address, {state: "pending", text: "写入中…等待设备回复"});
+  refreshMasterPointCard(area, unitId, address);
+  return api("/api/master/write", {conn: connWithUnit(master, unitId), area: area,
+      address: address, value: value})
     .then(function (data) {
       S.masterResult = {req: data.requestHex || "—", resp: data.responseHex || "—", text: data.text, error: data.error};
       if (!data.error) {
-        markMasterPointTime(master, area, address, "modified");
+        markMasterPointTime(master, area, unitId, address, "modified");
         var newVal = area === "coil" ? (value ? 1 : 0) : value;
-        S.pointValues[area + ":" + address] = {value: newVal};
-        var res = S.scanResults[area];
-        if (res && !res.error && address >= res.start && address < res.start + res.values.length) {
-          res.values[address - res.start] = newVal;
-        }
-        master.watch.forEach(function (w) {
-          if (w.area === area && w.address === address) S.watchValues[w.id] = {value: newVal};
-        });
-        setWriteFeedback(master, area, address, {state: "ok", text: "写入成功，设备已回复确认"});
+        S.pointValues[area + ":" + unitId + ":" + address] = {value: newVal};
+        var w = watchAt(master, area, unitId, address);
+        if (w) S.watchValues[w.id] = {value: newVal};
+        setWriteFeedback(master, area, unitId, address, {state: "ok", text: "写入成功，设备已回复确认"});
       } else {
         // 回复异常/超时：值保持原样，卡片内提示写入异常
-        setWriteFeedback(master, area, address,
+        setWriteFeedback(master, area, unitId, address,
           {state: "error", text: "写入异常：" + (data.text || "设备回复异常")});
       }
-      refreshMasterPointCard(area, address);
+      refreshMasterPointCard(area, unitId, address);
       renderMasterResult();
       refreshState();
       pollLogs();
     })
     .catch(function (e) {
-      setWriteFeedback(master, area, address, {state: "error", text: "写入异常：" + e.message});
-      refreshMasterPointCard(area, address);
+      setWriteFeedback(master, area, unitId, address, {state: "error", text: "写入异常：" + e.message});
+      refreshMasterPointCard(area, unitId, address);
       pollLogs();
     });
 }
 function effectiveInterval(master, w) {
-  // 点位自己设了间隔按自己的；没设（0/无设置）按开始轮询间隔；
-  // 两者都为 0 则不轮询。没有监视开关，轮询与否只看时间规则。
+  // 点位自己设了间隔（>0）按自己的持续轮询；没设（0）按开始轮询间隔；
+  // 两者都为 0 = 只轮询一次（开始时读一遍就停），不再是旧版的不轮询。
   if (w && w.pollIntervalMs) return w.pollIntervalMs;
   return master.pollIntervalMs || 0;
 }
-function pollUniverse(master) {
-  // 参与轮询的点位：四区扫描范围内的点位 + 范围外有点位设置的点位
-  var points = [];
-  var seen = {};
-  AREAS.forEach(function (area) {
-    var range = master.scan[area];
-    for (var i = 0; i < range.count; i++) {
-      var addr = range.start + i;
-      var w = watchAt(master, area, addr);
-      points.push(w || {id: "pt:" + area + ":" + addr, area: area, address: addr,
-                        pollIntervalMs: 0});
-      seen[area + ":" + addr] = true;
-    }
-  });
-  master.watch.forEach(function (w) {
-    if (!seen[w.area + ":" + w.address]) points.push(w);
-  });
-  return points;
-}
 function pollGroups(master) {
-  // 按实际间隔分组：同间隔同区的点位合并成一次请求读多个点位；
-  // 不同间隔各按各的节奏；实际间隔为 0 的点位不轮询。
-  var groups = {};
-  pollUniverse(master).forEach(function (w) {
+  // 只轮询配置里有的点位。按实际间隔分组：>0 的持续轮询（同间隔同区
+  // 同 Unit 合并请求），=0 的归入 once 组，开始时全部只读一次。
+  var groups = {}, once = [];
+  master.watch.forEach(function (w) {
     var interval = effectiveInterval(master, w);
-    if (!interval) return;
+    if (!interval) { once.push(w); return; }
     if (!groups[interval]) groups[interval] = [];
     groups[interval].push(w);
   });
-  return groups;
+  return {continuous: groups, once: once};
 }
 function readWatchGroup(master, points) {
-  // 同间隔的一组点位：按区域合并，一区一次请求读多个点位
+  // 一组点位：按区域合并（后端再按 Unit 分组），一区一次请求
   var byArea = {};
   points.forEach(function (w) {
     if (!byArea[w.area]) byArea[w.area] = [];
     byArea[w.area].push(w);
   });
-  Object.keys(byArea).forEach(function (area) {
+  var jobs = Object.keys(byArea).map(function (area) {
     var pts = byArea[area];
-    var key = "group:" + area + ":" + pts.map(function (w) { return w.address; }).join(",");
-    if (pollInFlight[key]) return;
+    var key = "group:" + area + ":" + pts.map(function (w) {
+      return (w.unitId || 1) + "!" + w.address;
+    }).join(",");
+    if (pollInFlight[key]) return Promise.resolve();
     pollInFlight[key] = true;
-    api("/api/master/read-points", {conn: master, area: area,
-      addresses: pts.map(function (w) { return w.address; }), poll: true})
+    return api("/api/master/read-points", {conn: master, area: area,
+      points: pts.map(function (w) {
+        return {unitId: w.unitId || 1, address: w.address};
+      }), poll: true})
       .then(function (data) {
         pts.forEach(function (w) {
-          var v = data.values ? data.values[String(w.address)] : undefined;
+          var unitId = w.unitId || 1;
+          var v = data.values ? data.values[unitId + ":" + w.address] : undefined;
           if (v === undefined) {
             S.watchValues[w.id] = {error: data.text || "读取失败"};
           } else {
             S.watchValues[w.id] = {value: v};
-            markMasterPointTime(master, area, w.address, "read");
-            var res = S.scanResults[area];
-            if (res && !res.error && w.address >= res.start &&
-                w.address < res.start + res.values.length) {
-              res.values[w.address - res.start] = v;
-            }
+            markMasterPointTime(master, area, unitId, w.address, "read");
           }
-          S.pointValues[area + ":" + w.address] = S.watchValues[w.id];
+          S.pointValues[area + ":" + unitId + ":" + w.address] = S.watchValues[w.id];
         });
       })
       .catch(function (e) {
         pts.forEach(function (w) {
           S.watchValues[w.id] = {error: e.message};
-          S.pointValues[area + ":" + w.address] = S.watchValues[w.id];
+          S.pointValues[area + ":" + (w.unitId || 1) + ":" + w.address] = S.watchValues[w.id];
         });
       })
       .then(function () {
@@ -856,6 +872,7 @@ function readWatchGroup(master, points) {
         renderMaster();
       });
   });
+  return Promise.all(jobs);
 }
 function pollTick() {
   // 只更新倒计时文字，不重渲染卡片，不打断输入
@@ -864,7 +881,7 @@ function pollTick() {
   var master = curMaster();
   if (!master) return;
   var now = Date.now();
-  var groups = pollGroups(master);
+  var groups = pollGroups(master).continuous;
   Object.keys(groups).forEach(function (intervalKey) {
     var interval = Number(intervalKey);
     var due = pollDueGroups[interval];
@@ -893,23 +910,49 @@ function togglePolling() {
     renderMaster();
     return;
   }
-  var groups = pollGroups(master);
-  var total = Object.keys(groups).reduce(function (n, k) { return n + groups[k].length; }, 0);
-  if (!total) {
-    setNotice("没有要轮询的点位：开始轮询间隔是 0，点位也没设间隔。给点位设间隔，或把开始轮询间隔填大于 0。");
+  if (!master.watch.length) {
+    setNotice("还没有点位：先点「＋ 新增点位」添加（地址可填 1!10001），再开始轮询。");
     return;
   }
+  var grouped = pollGroups(master);
+  var groups = grouped.continuous, once = grouped.once;
+  var continuousTotal = Object.keys(groups).reduce(function (n, k) {
+    return n + groups[k].length;
+  }, 0);
   var now = Date.now();
   pollDueGroups = {};
+  pollOnceDone = {};
+  S.polling = true;
   Object.keys(groups).forEach(function (intervalKey) {
     var interval = Number(intervalKey);
     pollDueGroups[interval] = now + interval;
     readWatchGroup(master, groups[interval]);  // 开始先立即读一次
   });
-  S.polling = true;
-  setNotice("主站轮询已开始：共 " + total + " 个点位，按实际间隔分组（" +
-    Object.keys(groups).map(function (k) { return k + "ms×" + groups[k].length + "点"; }).join("、") +
-    "），同间隔同区合并一次请求读多个点位；点位没设间隔按开始间隔 " + master.pollIntervalMs + " ms。");
+  var onceJob = Promise.resolve();
+  if (once.length) {
+    // 间隔 0 的点位全部只轮询一次
+    onceJob = readWatchGroup(master, once).then(function () {
+      once.forEach(function (w) { pollOnceDone[w.id] = true; });
+      renderMaster();
+    });
+  }
+  if (!continuousTotal) {
+    setNotice("开始轮询间隔为 0：全部 " + once.length + " 个点位只轮询一次，读完自动停止。");
+    onceJob.then(function () {
+      if (S.polling && !Object.keys(pollGroups(master).continuous).length) {
+        S.polling = false;
+        pollDueGroups = {};
+        setNotice("已只轮询一次：全部 " + once.length + " 个点位读完，轮询已停止。再点「开始轮询」可再读一次。");
+        renderMaster();
+      }
+    });
+  } else {
+    setNotice("主站轮询已开始：共 " + master.watch.length + " 个点位，" +
+      (once.length ? once.length + " 个间隔为 0 只轮询一次，" : "") +
+      continuousTotal + " 个按间隔持续轮询（" +
+      Object.keys(groups).map(function (k) { return k + "ms×" + groups[k].length + "点"; }).join("、") +
+      "），同间隔同区同 Unit 合并一次请求。");
+  }
   renderMaster();
 }
 function formatDelta(ms) {
@@ -919,6 +962,10 @@ function formatDelta(ms) {
 }
 function scopedLogs() {
   return S.logs.filter(function (e) {
+    // 全局日志（系统/配置/端口连接上线等没有设备归属的）在任何设备
+    // 范围下都显示——以前被设备范围滤掉，点「系统/配置/连接」分类
+    // 就筛不出东西，看起来像分类坏了。
+    if (!e.slaveId && !e.masterId) return true;
     if (S.logScope.kind === "slave") {
       var slave = null;
       S.cfg.slaves.forEach(function (s) { if (s.id === S.logScope.id) slave = s; });
@@ -937,7 +984,7 @@ function renderLogs() {
   if (!S.cfg) return;
   renderLogScope();
   var list = scopedLogs().filter(function (e) {
-    return S.logFilter === "all" || e.types.indexOf(S.logFilter) >= 0;
+    return S.logFilter === "all" || (e.types || []).indexOf(S.logFilter) >= 0;
   });
   var scopeLabel = "全部日志";
   if (S.logScope.kind === "slave") {
@@ -948,6 +995,18 @@ function renderLogs() {
     scopeLabel = "主站「" + (master ? master.name : "") + "」的日志";
   }
   $("logFilterLabel").textContent = "类型过滤（" + scopeLabel + "，共 " + list.length + " 条）";
+  var filterSel = $("logFilter");
+  if (filterSel) {
+    var scoped = scopedLogs();
+    Array.prototype.forEach.call(filterSel.options, function (opt) {
+      var base = {all: "全部", conn: "连接", frame: "报文", write: "写入",
+                  error: "异常", system: "系统", config: "配置"}[opt.value] || opt.value;
+      var n = opt.value === "all" ? scoped.length
+        : scoped.filter(function (e) { return (e.types || []).indexOf(opt.value) >= 0; }).length;
+      opt.textContent = base + "（" + n + "）";
+    });
+    if (filterSel.value !== S.logFilter) filterSel.value = S.logFilter;
+  }
   $("btnLogDelta").textContent = S.showDelta ? "隐藏时间差 Δ" : "显示时间差 Δ";
   $("btnLogScroll").textContent = S.logScroll ? "暂停滚动" : "继续滚动";
   var box = $("logBox");
@@ -957,13 +1016,15 @@ function renderLogs() {
     return;
   }
   box.innerHTML = list.map(function (e, i) {
-    var t = e.types[0] || "system";
+    var t = (e.types && e.types[0]) || "system";
     var cls = t === "error" ? "log-err" : t === "write" ? "log-write" : (t === "conn" || t === "config") ? "log-conn" : "log-dim";
     var delta = S.showDelta
       ? ' <span class="log-delta">Δ' + (i === 0 ? "—" : formatDelta(e.ts - list[i - 1].ts)) + "</span>"
       : "";
     return '<p><span class="log-dim">' + esc(e.time) + "</span>" + delta +
-      ' <span class="' + cls + '">[' + (LOG_LABEL[t] || t) + "]</span> " + esc(e.msg) +
+      ' <span class="' + cls + '">[' +
+      (e.types || [t]).map(function (x) { return LOG_LABEL[x] || x; }).join("·") +
+      "]</span> " + esc(e.msg) +
       (e.hex ? ' <span class="log-dim">' + esc(e.hex) + "</span>" : "") + "</p>";
   }).join("");
   if (S.logScroll) box.scrollTop = box.scrollHeight;
@@ -1049,42 +1110,43 @@ function renderPointEditor() {
     "</div></form>";
   $("modalRoot").innerHTML = modalHtml((p ? "编辑" : "新增") + AREA[area].label + "点位 · " + slave.name, html);
 }
-function openMasterPointEditor(area, addr, isNew) {
-  S.editor = {type: "master-point", area: area, address: addr, isNew: !!isNew,
-    form: null, error: "", confirmClear: false};
+function openMasterPointEditor(area, unitId, addr, isNew) {
+  S.editor = {type: "master-point", area: area, unitId: unitId, address: addr,
+    isNew: !!isNew, form: null, error: "", confirmClear: false};
   renderMasterPointEditor();
 }
 function openAddMasterPoint() {
   var master = curMaster();
   if (!master) { setNotice("还没有主站设备，点「添加设备」选主站添加。"); return; }
-  var area = S.area, range = master.scan[area], addr = range.start;
-  // 默认填扫描范围内第一个还没有点位设置的地址
-  for (var i = 0; i < range.count; i++) {
-    if (!watchAt(master, area, range.start + i)) { addr = range.start + i; break; }
-  }
-  openMasterPointEditor(area, addr, true);
+  var area = S.area;
+  var unitId = (S.lastUnitId === undefined || S.lastUnitId === null)
+    ? (master.defaultUnitId || 1) : S.lastUnitId;
+  var addr = 0;
+  while (watchAt(master, area, unitId, addr)) addr++;
+  openMasterPointEditor(area, unitId, addr, true);
 }
 function renderMasterPointEditor() {
   var ed = S.editor;
   var master = curMaster();
-  var area = ed.area, addr = ed.address;
-  var w = ed.isNew ? null : watchAt(master, area, addr);
-  var local = localPointForMaster(master, area, addr);
+  var area = ed.area, addr = ed.address, unitId = ed.unitId;
+  var w = ed.isNew ? null : watchAt(master, area, unitId, addr);
+  var local = localPointForMaster(master, area, unitId, addr);
   var bit = AREA[area].bit;
   var f = ed.form || {};  // 校验失败重渲染时保留刚填的值
   function val(key, fallback) { return f[key] !== undefined ? f[key] : fallback; }
   var html = '<form data-form="master-point-save" class="modal-form">' +
     '<p class="desc" style="margin:0">' + AREA[area].label + "区" +
-    (ed.isNew ? " · 新增点位设置（地址已有设置时，保存即修改那个点位）"
-              : " · 地址 " + addr + "（参考地址 " + refAddr(area, addr) + "）") +
+    (ed.isNew ? " · 新增点位（站号和地址已有同点位时，保存即修改那个点位）"
+              : " · " + pointRef(area, unitId, addr) + "（协议地址 " + addr + "）") +
     (AREA[area].writable ? "" : " · 只读区") + "</p>" +
-    '<div class="modal-grid">';
-  if (ed.isNew) {
-    html += '<label><span class="label">地址（0 起，' + refAddr(area, 0) + ' 对应 0）</span>' +
-      '<input name="address" type="number" min="0" max="65535" value="' +
-      esc(val("address", addr)) + '" class="input"></label>';
-  }
-  html += '<label' + (ed.isNew ? "" : ' class="span2"') + '><span class="label">名称</span>' +
+    '<div class="modal-grid">' +
+    '<label><span class="label">Unit ID（站号 0~247）</span>' +
+    '<input name="unitId" type="number" min="0" max="247" value="' +
+    esc(val("unitId", unitId)) + '" class="input"></label>' +
+    '<label><span class="label">地址（协议地址 0 起，或填 ' + unitId + "!" + refAddr(area, 0) + '）</span>' +
+    '<input name="address" type="text" value="' +
+    esc(val("address", addr)) + '" placeholder="如 10 或 1!' + refAddr(area, 10) + '" class="input"></label>' +
+    '<label class="span2"><span class="label">名称</span>' +
     '<input name="name" type="text" maxlength="60" value="' +
     esc(val("name", w && w.name ? w.name : "")) +
     '" placeholder="' + esc(local && local.name ? local.name : "如 产量计数器") + '" class="input"></label>';
@@ -1097,35 +1159,39 @@ function renderMasterPointEditor() {
       esc(val("unit", w && w.unit ? w.unit : "")) +
       '" placeholder="如 ℃" class="input"></label>';
   }
-  html += '<label><span class="label">轮询间隔 ms（0=按开始轮询间隔 ' + master.pollIntervalMs + '，都为 0 不轮询）</span>' +
+  html += '<label><span class="label">轮询间隔 ms（0=按开始轮询间隔 ' + master.pollIntervalMs +
+    '，都为 0 只轮询一次）</span>' +
     '<input name="pollIntervalMs" type="number" min="0" max="3600000" step="100" value="' +
     esc(val("pollIntervalMs", w ? w.pollIntervalMs : 0)) + '" class="input"></label>' +
     '</div>' +
-    (bit ? "" : '<p class="desc">显示值 = 原始值 / 10^小数点（如原始 250、小数点 1 显示 25.0），写入时按显示值反算回原始整数。</p>') +
+    '<p class="desc">地址可填协议地址（如 10，站号用左边 Unit ID），也可直接填 1!' + refAddr(area, 10) +
+    " 这种 Unit!参考地址，站号以 ! 前面的为准。" +
+    (bit ? "" : "显示值 = 原始值 / 10^小数点（如原始 250、小数点 1 显示 25.0），写入时反算。") + "</p>" +
     (ed.error ? '<p class="error-text">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap"><button type="submit" class="btn-primary">' +
     (ed.isNew ? "保存点位" : "保存设置") + "</button>" +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
     (w ? '<button type="button" class="btn-danger" style="margin-left:auto" data-action="clear-master-point">' +
-      (ed.confirmClear ? "确认清除设定" : "清除设定") + "</button>" : "") +
+      (ed.confirmClear ? "确认删除点位" : "删除点位") + "</button>" : "") +
     "</div></form>";
   var titleName = w && w.name ? w.name : (local && local.name ? local.name : "点位 " + addr);
   $("modalRoot").innerHTML = modalHtml(ed.isNew
     ? "新增" + AREA[area].label + "点位 · " + master.name
-    : "编辑点位 · " + titleName + "（" + refAddr(area, addr) + "）", html);
+    : "编辑点位 · " + titleName + "（" + pointRef(area, unitId, addr) + "）", html);
 }
 function deviceFormDefaults(deviceType, device) {
   if (device) return clone(device);
   if (deviceType === "master") {
+    // 主站不填 Unit ID（站号在点位上）；轮询间隔默认 0 ms = 只轮询一次
     return {name: "新主站", host: "127.0.0.1",
       port: S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502,
-      unitId: S.cfg.slaves[0] ? S.cfg.slaves[0].unitId : 1,
-      protocol: "tcp", timeoutSec: 3};
+      protocol: "tcp", timeoutSec: 3, pollIntervalMs: 0};
   }
   var nextUnit = Math.min(247, Math.max.apply(null, S.cfg.slaves.map(function (x) { return x.unitId; }).concat([0])) + 1);
   return {name: "新从站", unitId: nextUnit,
     port: S.cfg.slaves[0] ? S.cfg.slaves[0].port : 502, protocol: "tcp",
-    coilCount: 24, discreteCount: 16, holdingCount: 1000, inputCount: 100};
+    rtuCrcCheck: true,
+    coilCount: 0, discreteCount: 0, holdingCount: 0, inputCount: 0};
 }
 function openDeviceEditor(deviceType, device) {
   S.editor = {type: "device", deviceType: deviceType, device: device, mode: "form",
@@ -1158,6 +1224,8 @@ function captureDeviceForm() {
   if (!ed || !form) return;
   var fd = formData(form);
   Object.keys(fd).forEach(function (k) { ed.form[k] = fd[k]; });
+  var crcBox = form.querySelector('[name="rtuCrcCheck"]');
+  if (crcBox) ed.form.rtuCrcCheck = crcBox.checked;
 }
 function deviceFormHtml(ed) {
   var f = ed.form;
@@ -1174,15 +1242,19 @@ function deviceFormHtml(ed) {
     html += '<label><span class="label">要连接的 IP / 主机名</span><input name="host" type="text" maxlength="255" value="' +
       esc(f.host || "127.0.0.1") + '" placeholder="192.168.1.10" class="input"></label>' +
       num("port", "端口", f.port, 1, 65535) +
-      num("unitId", "Unit ID（站号 0~247）", f.unitId, 0, 247) +
+      num("pollIntervalMs", "轮询间隔 ms（默认 0=只轮询一次）",
+          f.pollIntervalMs === undefined ? 0 : f.pollIntervalMs, 0, 3600000, 100) +
       num("timeoutSec", "超时（秒）", f.timeoutSec, 0.5, 30, 0.5);
   } else {
     html += num("unitId", "Unit ID（站号 1~247）", f.unitId, 1, 247) +
       num("port", "监听端口", f.port, 1, 65535) +
-      num("coilCount", "线圈数量", f.coilCount, 0, 65536) +
-      num("discreteCount", "离散输入数量", f.discreteCount, 0, 65536) +
-      num("holdingCount", "保持寄存器数量", f.holdingCount, 0, 65536) +
-      num("inputCount", "输入寄存器数量", f.inputCount, 0, 65536);
+      num("coilCount", "线圈地址范围（数量）", f.coilCount, 0, 65536) +
+      num("discreteCount", "离散输入地址范围（数量）", f.discreteCount, 0, 65536) +
+      num("holdingCount", "保持寄存器地址范围（数量）", f.holdingCount, 0, 65536) +
+      num("inputCount", "输入寄存器地址范围（数量）", f.inputCount, 0, 65536) +
+      '<label style="display:flex;align-items:center;gap:8px;font-size:14px">' +
+      '<input name="rtuCrcCheck" type="checkbox"' + (f.rtuCrcCheck === false ? "" : " checked") +
+      ' style="width:20px;height:20px">RTU 校验 CRC（取消勾选后 CRC 不对的 RTU 帧也应答，TCP 不受影响）</label>';
   }
   html += '<label class="span2"><span class="label">协议</span><select name="protocol" class="input" aria-label="协议">' +
     '<option value="tcp"' + (f.protocol === "tcp" ? " selected" : "") + ">标准 Modbus TCP</option>" +
@@ -1191,8 +1263,8 @@ function deviceFormHtml(ed) {
       ">同时支持 TCP 和 RTU（同一端口自动识别）</option>") +
     "</select></label></div></form>" +
     '<p class="desc">' + (isMaster
-      ? "保存后选中这台主站，下方就会出现主站调试（扫描/轮询/写入）。扫描范围和点位设置在调试区里改。"
-      : "保存后在点位区定义点位和模拟数据；需要带点位一起导入时用上面的 YAML 方式。") + "</p>";
+      ? "主站不填 Unit ID，站号在点位上（如 1!10001）。保存后在主站调试里新增点位；默认没有点位。"
+      : "四区数量只是地址范围，默认没有点位，保存后在点位区新增；需要带点位一起导入时用上面的 YAML 方式。") + "</p>";
   return html;
 }
 function renderDeviceEditor() {
@@ -1217,8 +1289,8 @@ function renderDeviceEditor() {
     html += deviceFormHtml(ed);
   } else {
     html += '<p class="desc">直接改 YAML、粘贴导出的设备 YAML，或导入 .yaml 文件。' +
-      (isMaster ? "host/port/unit_id 是要连接的从站地址，scan 是四区扫描范围，watch 是四区全部点位。"
-                : "counts 是四区点位数量，points 是四区全部点位。") +
+      (isMaster ? "host/port 是要连接的地址，站号在点位 unit_id 上（也可写 address: \"1!40011\"），watch 只写配置里有的点位。"
+                : "counts 是四区地址范围，points 只写配置里有的点位，rtu_crc_check 控制 RTU 是否校验 CRC。") +
       (device ? "保存时点位以这里的 YAML 为准：文件里没有的区/点位会被删除。" : "") + "</p>" +
       '<div class="flexwrap" style="margin-top:8px">' +
       '<label class="btn" style="cursor:pointer">导入 YAML 文件' +
@@ -1272,8 +1344,8 @@ function saveDeviceForm() {
   var port = Number(f.port), unitId = Number(f.unitId);
   if (!name) { fail("给设备起个名字。"); return; }
   if (!Number.isInteger(port) || port < 1 || port > 65535) { fail("端口要在 1~65535。"); return; }
-  if (!Number.isInteger(unitId) || unitId < (isMaster ? 0 : 1) || unitId > 247) {
-    fail("Unit ID（站号）要在 " + (isMaster ? "0" : "1") + "~247。"); return;
+  if (!isMaster && (!Number.isInteger(unitId) || unitId < 1 || unitId > 247)) {
+    fail("Unit ID（站号）要在 1~247。"); return;
   }
   var next = clone(S.cfg);
   var deviceId;
@@ -1282,11 +1354,17 @@ function saveDeviceForm() {
     var timeoutSec = Number(f.timeoutSec);
     if (!host || /\s/.test(host)) { fail("IP / 主机名不能为空，也不能带空格，如 192.168.1.10。"); return; }
     if (!isFinite(timeoutSec) || timeoutSec < 0.5 || timeoutSec > 30) { fail("超时要在 0.5~30 秒。"); return; }
+    var pollMs = Number(f.pollIntervalMs);
+    if (!Number.isInteger(pollMs) || pollMs < 0 || pollMs > 3600000 ||
+        (pollMs > 0 && pollMs < 200)) {
+      fail("轮询间隔填 0（只轮询一次）或 200~3600000 ms。"); return;
+    }
     var oldM = ed.device;
     deviceId = oldM ? oldM.id : uid();
-    var master = {id: deviceId, name: name, host: host, port: port, unitId: unitId,
+    var master = {id: deviceId, name: name, host: host, port: port,
+      defaultUnitId: oldM ? (oldM.defaultUnitId || 1) : 1,
       protocol: f.protocol === "rtu" ? "rtu" : "tcp", timeoutSec: timeoutSec,
-      pollIntervalMs: oldM ? oldM.pollIntervalMs : 0,
+      pollIntervalMs: pollMs,
       scan: oldM ? oldM.scan : {coil: {start: 0, count: 24}, discrete: {start: 0, count: 16},
         holding: {start: 0, count: 20}, input: {start: 0, count: 20}},
       watch: oldM ? oldM.watch : []};
@@ -1311,6 +1389,7 @@ function saveDeviceForm() {
     deviceId = oldS ? oldS.id : uid();
     var slave = {id: deviceId, name: name, unitId: unitId, port: port,
       protocol: ["rtu", "both"].indexOf(f.protocol) >= 0 ? f.protocol : "tcp",
+      rtuCrcCheck: f.rtuCrcCheck !== false,
       coilCount: counts.coilCount, discreteCount: counts.discreteCount,
       holdingCount: counts.holdingCount, inputCount: counts.inputCount};
     var foundS = false;
@@ -1341,13 +1420,13 @@ function renderMasterEditor() {
     '<label><span class="label">IP / 主机名</span><input name="host" type="text" maxlength="255" value="' +
     esc(m ? m.host : "127.0.0.1") + '" placeholder="192.168.1.10" class="input"></label>' +
     '<label><span class="label">端口</span><input name="port" type="number" min="1" max="65535" value="' + (m ? m.port : 502) + '" class="input"></label>' +
-    '<label><span class="label">Unit ID（站号 0~247）</span><input name="unitId" type="number" min="0" max="247" value="' + (m ? m.unitId : 1) + '" class="input"></label>' +
+    '<label><span class="label">轮询间隔 ms（0=只轮询一次）</span><input name="pollIntervalMs" type="number" min="0" max="3600000" step="100" value="' + (m ? m.pollIntervalMs : 0) + '" class="input"></label>' +
     '<label><span class="label">超时（秒）</span><input name="timeoutSec" type="number" min="0.5" max="30" step="0.5" value="' + (m ? m.timeoutSec : 3) + '" class="input"></label>' +
     '<label class="span2"><span class="label">协议</span><select id="masterProtocol" class="input" aria-label="协议">' +
     '<option value="tcp"' + (ed.protocol === "tcp" ? " selected" : "") + ">标准 Modbus TCP（MBAP 头）</option>" +
     '<option value="rtu"' + (ed.protocol === "rtu" ? " selected" : "") + ">TCP 转 RTU（RTU over TCP，带 CRC）</option>" +
     "</select></label></div>" +
-    '<p class="desc">扫描范围、轮询间隔和点位设置在主站卡片下的调试区改，会随连接一起保存；这里改连接参数不会清掉它们。</p>' +
+    '<p class="desc">站号在点位上（如 1!10001），这里不填 Unit ID；改连接参数不会清掉点位。</p>' +
     (ed.error ? '<p class="error-text">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap"><button type="submit" class="btn-primary">保存连接</button>' +
     '<button type="button" class="btn" data-action="close-editor">取消</button>' +
@@ -1374,7 +1453,7 @@ function renderImportMasterPoints() {
     '<label class="btn" style="cursor:pointer">选择 YAML 文件' +
     '<input type="file" id="masterPointsYamlFile" accept=".yaml,.yml,.json,.txt" aria-label="选择要导入的点位 YAML 文件" class="hidden"></label></div>' +
     '<textarea id="masterPointsYamlText" class="yaml-text" style="height:224px" aria-label="粘贴要导入的点位 YAML" spellcheck="false" ' +
-    'placeholder="area: holding&#10;points:&#10;  - address: 10&#10;    name: 产量计数器&#10;    poll_interval_ms: 1000&#10;    decimals: 1&#10;    unit: 个">' +
+    'placeholder="area: holding&#10;points:&#10;  - unit_id: 1&#10;    address: 10&#10;    name: 产量计数器&#10;    poll_interval_ms: 1000&#10;    decimals: 1&#10;    unit: 个">' +
     esc(ed.text) + "</textarea>" +
     (ed.error ? '<p class="error-text" style="margin-top:8px">' + esc(ed.error) + "</p>" : "") +
     '<div class="flexwrap" style="margin-top:12px">' +
@@ -1472,7 +1551,7 @@ document.addEventListener("click", function (ev) {
     var dtype = btn.getAttribute("data-type") || "slave";
     downloadUrl("/api/devices/" + dtype + "/" + encodeURIComponent(btn.getAttribute("data-id")) + ".yaml");
     var expDevice = dtype === "master" ? master : slave;
-    setNotice("已导出本设备 YAML（含点位）：这台设备全部四个区的全部点位都在里面（" +
+    setNotice("已导出本设备 YAML（含点位）：这台设备配置里四个区的点位都在里面（" +
       (expDevice ? devicePointCountsText(dtype, expDevice) : "") +
       "），与当前选中的区无关。在「添加设备」里选" + (dtype === "master" ? "主站" : "从站") + "导入就能加回来。");
   } else if (action === "select-area") {
@@ -1545,7 +1624,7 @@ document.addEventListener("click", function (ev) {
     downloadUrl("/api/masters/" + encodeURIComponent(master.id) +
       "/points.yaml?area=" + encodeURIComponent(S.area));
     setNotice("已导出本区点位 YAML：主站「" + master.name + "」" + AREA[S.area].label +
-      "区全部共 " + exportCount + " 个点位（只含这个区，不含其他区和连接参数）。");
+      "区共 " + exportCount + " 个点位（只含这个区配置里有的点位，不含其他区和连接参数）。");
   } else if (action === "import-master-points") {
     openImportMasterPoints();
   } else if (action === "add-master-point") {
@@ -1575,7 +1654,8 @@ document.addEventListener("click", function (ev) {
   } else if (action === "toggle-polling") {
     togglePolling();
   } else if (action === "scan-write-coil") {
-    writeCard("coil", Number(btn.getAttribute("data-addr")), Number(btn.getAttribute("data-value")));
+    writeCard("coil", Number(btn.getAttribute("data-unit") || 1),
+      Number(btn.getAttribute("data-addr")), Number(btn.getAttribute("data-value")));
   } else if (action === "scan-select-holding") {
     S.writeTarget = {area: "holding", address: Number(btn.getAttribute("data-addr"))};
     renderMaster();
@@ -1583,7 +1663,8 @@ document.addEventListener("click", function (ev) {
     S.writeTarget = null;
     renderMaster();
   } else if (action === "edit-master-point") {
-    openMasterPointEditor(btn.getAttribute("data-area"), Number(btn.getAttribute("data-addr")));
+    openMasterPointEditor(btn.getAttribute("data-area"),
+      Number(btn.getAttribute("data-unit") || 1), Number(btn.getAttribute("data-addr")));
   } else if (action === "clear-master-point") {
     var edc = S.editor;
     if (!edc.confirmClear) { edc.confirmClear = true; renderMasterPointEditor(); return; }
@@ -1591,16 +1672,20 @@ document.addEventListener("click", function (ev) {
     nextC.masters.forEach(function (m) {
       if (m.id === master.id) {
         m.watch = m.watch.filter(function (x) {
-          return !(x.area === edc.area && x.address === edc.address);
+          return !(x.area === edc.area && (x.unitId || 1) === edc.unitId &&
+                   x.address === edc.address);
         });
       }
     });
     closeEditor();
-    saveConfig(nextC, AREA[edc.area].label + " " + edc.address + " 的设定已清除。", true);
+    saveConfig(nextC, AREA[edc.area].label + " " + pointRef(edc.area, edc.unitId, edc.address) + " 点位已删除。", true);
   } else if (action === "point-read") {
-    setWriteFeedback(master, btn.getAttribute("data-area"), Number(btn.getAttribute("data-addr")), null);
-    readWatch({id: "point:" + btn.getAttribute("data-area") + ":" + btn.getAttribute("data-addr"),
-      area: btn.getAttribute("data-area"), address: Number(btn.getAttribute("data-addr"))}, false);
+    var prUnit = Number(btn.getAttribute("data-unit") || 1);
+    setWriteFeedback(master, btn.getAttribute("data-area"), prUnit,
+      Number(btn.getAttribute("data-addr")), null);
+    var prWatch = watchAt(master, btn.getAttribute("data-area"), prUnit,
+      Number(btn.getAttribute("data-addr")));
+    if (prWatch) readWatch(prWatch, false);
   } else if (action === "watch-read") {
     var w = master.watch.filter(function (x) { return x.id === btn.getAttribute("data-id"); })[0];
     if (w) readWatch(w, false);
@@ -1792,57 +1877,34 @@ document.addEventListener("change", function (ev) {
     // 写入框/本地改值框不是设置项：忽略其 change。以前这里无条件
     // renderMaster()，保持寄存器输入失焦触发 change 时整区重渲染把
     // 表单销毁，点「修改」的提交就丢了——表现为保存寄存器无法写入。
-    if (["poll-interval", "scan-start", "scan-count", "watch-interval",
-         "point-name", "point-interval", "point-decimals",
-         "point-unit"].indexOf(setting) < 0) return;
+    if (["poll-interval", "scan-start", "scan-count", "scan-unit"].indexOf(setting) < 0) return;
     var master = curMaster();
     if (!master) return;
     var v = Number(el.value);
+    if (!isFinite(v)) return;
+    if (setting === "scan-unit") {
+      S.scanUnit = Math.max(0, Math.min(247, Math.round(v)));
+      return;
+    }
     var next = clone(S.cfg);
     var target = null;
     next.masters.forEach(function (m) { if (m.id === master.id) target = m; });
     if (!target) return;
-    if (setting !== "point-name" && setting !== "point-unit" && !isFinite(v)) return;
     if (setting === "poll-interval") {
       if (!Number.isInteger(v) || v < 0 || (v > 0 && v < 200)) {
-        setNotice("开始轮询间隔填 0（只按点位间隔）或至少 200 ms。"); renderMaster(); return;
+        setNotice("开始轮询间隔填 0（只轮询一次）或至少 200 ms。"); renderMaster(); return;
       }
       target.pollIntervalMs = Math.min(3600000, v);
+      pollOnceDone = {};
       setNotice("开始轮询间隔已设为 " + target.pollIntervalMs + " ms 并保存" +
-        (target.pollIntervalMs ? "（点位没设间隔的按这个）。" : "（只按点位自己的间隔，没设的不轮询）。"));
+        (target.pollIntervalMs ? "（点位没设间隔的按这个持续轮询）。"
+                               : "（间隔为 0 的点位只轮询一次；点位自己设了间隔的仍持续轮询）。"));
     } else if (setting === "scan-start") {
       var a1 = el.getAttribute("data-area");
       target.scan[a1].start = Math.max(0, Math.min(65535, Math.round(v)));
     } else if (setting === "scan-count") {
       var a2 = el.getAttribute("data-area");
       target.scan[a2].count = Math.max(1, Math.min(AREA[a2].bit ? 2000 : 125, Math.round(v)));
-    } else if (setting === "watch-interval") {
-      target.watch.forEach(function (w) {
-        if (w.id === el.getAttribute("data-id")) w.pollIntervalMs = Math.max(0, Math.min(3600000, Math.round(v)));
-      });
-    } else if (setting === "point-name" || setting === "point-interval" ||
-               setting === "point-decimals" || setting === "point-unit") {
-      var pa = el.getAttribute("data-area");
-      var paddr = Number(el.getAttribute("data-addr"));
-      var entry = null;
-      target.watch.forEach(function (w) { if (w.area === pa && w.address === paddr) entry = w; });
-      if (!entry) {
-        entry = {id: uid(), area: pa, address: paddr, name: "", pollIntervalMs: 0, decimals: 0, unit: ""};
-        target.watch.push(entry);
-      }
-      if (setting === "point-name") entry.name = String(el.value || "").trim().slice(0, 60);
-      if (setting === "point-interval") {
-        entry.pollIntervalMs = isFinite(v) ? Math.max(0, Math.min(3600000, Math.round(v))) : 0;
-      }
-      if (setting === "point-decimals") {
-        entry.decimals = isFinite(v) ? Math.max(0, Math.min(6, Math.round(v))) : 0;
-      }
-      if (setting === "point-unit") entry.unit = String(el.value || "").trim().slice(0, 16);
-      if (!entry.name && !entry.pollIntervalMs && !entry.decimals && !entry.unit) {
-        target.watch = target.watch.filter(function (w) { return w.id !== entry.id; });
-      }
-      setNotice(AREA[pa].label + " " + paddr + " 设定已保存" +
-        (entry.pollIntervalMs ? "，轮询间隔 " + entry.pollIntervalMs + " ms。" : "。"));
     }
     S.cfg = next;
     saveQuietDebounced();
@@ -1910,7 +1972,18 @@ document.addEventListener("submit", function (ev) {
     S.fcOpen = false;
     var fcDetails = $("fcDetails");
     if (fcDetails) fcDetails.removeAttribute("open");
-    api("/api/master", {conn: master, fc: S.fc, address: Number(fd.addr), value: String(fd.value || "")})
+    var fcArea = {1: "coil", 2: "discrete", 3: "holding", 4: "input",
+                  5: "coil", 6: "holding", 15: "coil", 16: "holding"}[S.fc] || "holding";
+    var fcParsed = parseUnitAddress(fcArea, fd.addr, Number(fd.unitId));
+    if (!fcParsed || !Number.isInteger(fcParsed.unitId) ||
+        fcParsed.unitId < 0 || fcParsed.unitId > 247 ||
+        fcParsed.address < 0 || fcParsed.address > 65535) {
+      setNotice("地址看不懂：填协议地址（如 10）加 Unit ID，或填 1!40011 这种 Unit!参考地址。");
+      return;
+    }
+    S.fcUnit = fcParsed.unitId;
+    api("/api/master", {conn: connWithUnit(master, fcParsed.unitId), fc: S.fc,
+        address: fcParsed.address, value: String(fd.value || "")})
       .then(function (data) {
         S.masterResult = {req: data.requestHex || "—", resp: data.responseHex || "—", text: data.text, error: data.error};
         renderMasterResult();
@@ -1926,85 +1999,98 @@ document.addEventListener("submit", function (ev) {
     var wv = Math.round(Number(fd.wv) * Math.pow(10, wdec));
     var waddr2 = Number(form.getAttribute("data-addr"));
     if (Number.isInteger(waddr2) && isFinite(wv) && wv >= 0 && wv <= 65535) {
-      writeCard("holding", waddr2, wv);
+      writeCard("holding", Number(form.getAttribute("data-unit") || 1), waddr2, wv);
     } else {
       setNotice(wdec ? "写入值换算成原始值后要在 0~65535（当前小数点 " + wdec + " 位）。" : "寄存器值要在 0~65535。");
     }
   } else if (kind === "scan-write-coil") {
-    writeCard("coil", Number(form.getAttribute("data-addr")), Number(fd.wv) ? 1 : 0);
+    writeCard("coil", Number(form.getAttribute("data-unit") || 1),
+      Number(form.getAttribute("data-addr")), Number(fd.wv) ? 1 : 0);
   } else if (kind === "master-point-save") {
     var edm2 = S.editor;
     var mArea = edm2.area;
-    var mAddr = edm2.isNew ? Number(fd.address) : edm2.address;
+    var parsed = parseUnitAddress(mArea, fd.address, Number(fd.unitId));
     var mName = String(fd.name || "").trim().slice(0, 60);
     var mDec = AREA[mArea].bit ? 0 : Number(fd.decimals);
-    var mUnit = AREA[mArea].bit ? "" : String(fd.unit || "").trim().slice(0, 16);
+    var mEngUnit = AREA[mArea].bit ? "" : String(fd.unit || "").trim().slice(0, 16);
     var mInterval = Number(fd.pollIntervalMs);
     function failMp(msg) {
       edm2.error = msg;
-      edm2.form = {address: fd.address, name: fd.name, decimals: fd.decimals,
-        unit: fd.unit, pollIntervalMs: fd.pollIntervalMs};
+      edm2.form = {unitId: fd.unitId, address: fd.address, name: fd.name,
+        decimals: fd.decimals, unit: fd.unit, pollIntervalMs: fd.pollIntervalMs};
       renderMasterPointEditor();
+    }
+    if (!parsed) {
+      failMp("地址看不懂：填协议地址（如 10）加 Unit ID，或填 1!" + refAddr(mArea, 10) + " 这种 Unit!参考地址。");
+      return;
+    }
+    var mUnitId = parsed.unitId, mAddr = parsed.address;
+    if (!Number.isInteger(mUnitId) || mUnitId < 0 || mUnitId > 247) {
+      failMp("Unit ID（站号）要在 0~247。"); return;
     }
     if (!Number.isInteger(mAddr) || mAddr < 0 || mAddr > 65535) {
       failMp("地址要在 0~65535（协议地址，0 起）。"); return;
     }
     if (!Number.isInteger(mDec) || mDec < 0 || mDec > 6) { failMp("小数点位数要在 0~6。"); return; }
     if (!Number.isInteger(mInterval) || mInterval < 0 || mInterval > 3600000) {
-      failMp("轮询间隔要在 0~3600000 ms（0=按开始轮询间隔，都为 0 不轮询）。"); return;
+      failMp("轮询间隔要在 0~3600000 ms（0=按开始轮询间隔，都为 0 只轮询一次）。"); return;
     }
-    var existedBefore = !!watchAt(master, mArea, mAddr);
+    var existedBefore = !!watchAt(master, mArea, mUnitId, mAddr);
+    var editingSame = !edm2.isNew && edm2.unitId === mUnitId && edm2.address === mAddr;
+    if (!edm2.isNew && !editingSame && existedBefore) {
+      failMp(pointRef(mArea, mUnitId, mAddr) + " 已经有点位了，换个站号/地址，或去编辑那个点位。");
+      return;
+    }
     var nextMp = clone(S.cfg);
     var savedEntry = null;
     nextMp.masters.forEach(function (m) {
       if (m.id !== master.id) return;
       var entry = null;
-      m.watch.forEach(function (x) { if (x.area === mArea && x.address === mAddr) entry = x; });
+      m.watch.forEach(function (x) {
+        if (!edm2.isNew && x.area === mArea && (x.unitId || 1) === edm2.unitId &&
+            x.address === edm2.address) entry = x;
+      });
       if (!entry) {
-        entry = {id: uid(), area: mArea, address: mAddr, name: "", pollIntervalMs: 0,
-          decimals: 0, unit: ""};
+        m.watch.forEach(function (x) {
+          if (x.area === mArea && (x.unitId || 1) === mUnitId && x.address === mAddr) entry = x;
+        });
+      }
+      if (!entry) {
+        entry = {id: uid(), area: mArea, unitId: mUnitId, address: mAddr, name: "",
+          pollIntervalMs: 0, decimals: 0, unit: ""};
         m.watch.push(entry);
       }
+      entry.unitId = mUnitId;
+      entry.address = mAddr;
       entry.name = mName;
       entry.decimals = mDec;
-      entry.unit = mUnit;
+      entry.unit = mEngUnit;
       entry.pollIntervalMs = mInterval;
-      // 编辑已有卡片时全部清空 = 清除设定；新增点位即使全空也保留，
-      // 这样范围外地址的卡片会出现、导出本区点位也能带上它
-      if (!edm2.isNew && !entry.name && !entry.pollIntervalMs && !entry.decimals && !entry.unit) {
-        m.watch = m.watch.filter(function (x) { return x.id !== entry.id; });
-        entry = null;
-      }
+      m.defaultUnitId = mUnitId;  // 下次新增点位默认沿用这个站号
       savedEntry = entry;
-      // 跳到这张卡片所在页（扫描范围内按地址，范围外在卡片列表末尾）
-      var range = m.scan[mArea];
-      if (mAddr >= range.start && mAddr < range.start + range.count) {
-        S.masterPage = Math.floor((mAddr - range.start) / 10);
-      } else {
-        var outsideIdx = 0, pos = -1;
-        m.watch.forEach(function (x) {
-          if (x.area === mArea && (x.address < range.start || x.address >= range.start + range.count)) {
-            if (x.address === mAddr) pos = outsideIdx;
-            outsideIdx++;
-          }
-        });
-        if (pos >= 0) S.masterPage = Math.floor((range.count + pos) / 10);
-      }
+      var cards = m.watch.filter(function (x) { return x.area === mArea; })
+        .sort(function (a, b) { return (a.unitId || 1) - (b.unitId || 1) || a.address - b.address; });
+      var pos = cards.indexOf(entry);
+      if (pos >= 0) S.masterPage = Math.floor(pos / 10);
     });
+    S.lastUnitId = mUnitId;
+    S.scanUnit = mUnitId;
+    delete pollOnceDone[savedEntry.id];
     closeEditor();
+    var ref = pointRef(mArea, mUnitId, mAddr);
     var saveMsg = edm2.isNew
       ? (existedBefore
-          ? AREA[mArea].label + "地址 " + mAddr + " 已有点位设置，已修改该点位并保存。"
-          : "已新增" + AREA[mArea].label + "点位 " + mAddr +
+          ? AREA[mArea].label + " " + ref + " 已有点位，已修改该点位并保存。"
+          : "已新增" + AREA[mArea].label + "点位 " + ref +
             (mName ? "「" + mName + "」" : "") + "并保存。")
-      : AREA[mArea].label + " " + mAddr + " 设置已保存" +
-        (mInterval ? "，轮询间隔 " + mInterval + " ms。" : "，间隔按开始轮询设置。");
+      : AREA[mArea].label + " " + ref + " 设置已保存" +
+        (mInterval ? "，轮询间隔 " + mInterval + " ms。"
+                   : "，间隔 0（按开始轮询间隔，都为 0 只轮询一次）。");
     saveConfig(nextMp, saveMsg, true)
       .then(function () {
         if (S.polling && savedEntry) {
-          // 改了间隔就按新间隔重新排该组下一次（保存后立即生效）
           var iv = savedEntry.pollIntervalMs || master.pollIntervalMs;
-          pollDueGroups[iv] = Date.now() + iv;
+          if (iv) pollDueGroups[iv] = Date.now() + iv;
         }
         renderMaster();
       });
@@ -2056,26 +2142,28 @@ document.addEventListener("submit", function (ev) {
     if (!exists) nextP.points.push(point);
     closeEditor();
     saveConfig(nextP, expanded
-      ? "已保存点位，并把" + AREA[areaP].label + "数量扩到 " + (address + 1) + "。"
+      ? "已保存点位，并把" + AREA[areaP].label + "地址范围扩到 " + (address + 1) + "。"
       : "点位已保存。").then(function () { localSet(point.slaveId, point.area, point.address, point.value); });
   } else if (kind === "master-save") {
     var edm = S.editor;
     var mname = String(fd.name || "").trim();
     var host = String(fd.host || "").trim();
     var port = Number(fd.port);
-    var unitId = Number(fd.unitId);
+    var pollMs2 = Number(fd.pollIntervalMs);
     var timeoutSec = Number(fd.timeoutSec);
     function failM(msg) { edm.error = msg; renderMasterEditor(); }
     if (!mname) { failM("给连接起个名字。"); return; }
     if (!host || /\s/.test(host)) { failM("IP / 主机名不能为空，也不能带空格，如 192.168.1.10 或 127.0.0.1。"); return; }
     if (!Number.isInteger(port) || port < 1 || port > 65535) { failM("端口要在 1~65535。"); return; }
-    if (!Number.isInteger(unitId) || unitId < 0 || unitId > 247) { failM("Unit ID（站号）要在 0~247（0 是广播，只能写）。"); return; }
+    if (!Number.isInteger(pollMs2) || pollMs2 < 0 || pollMs2 > 3600000 ||
+        (pollMs2 > 0 && pollMs2 < 200)) { failM("轮询间隔填 0（只轮询一次）或 200~3600000 ms。"); return; }
     if (!isFinite(timeoutSec) || timeoutSec < 0.5 || timeoutSec > 30) { failM("超时要在 0.5~30 秒。"); return; }
     var old = edm.master;
     var newMaster = {
-      id: old ? old.id : uid(), name: mname, host: host, port: port, unitId: unitId,
+      id: old ? old.id : uid(), name: mname, host: host, port: port,
+      defaultUnitId: old ? (old.defaultUnitId || 1) : 1,
       protocol: edm.protocol, timeoutSec: timeoutSec,
-      pollIntervalMs: old ? old.pollIntervalMs : 0,
+      pollIntervalMs: pollMs2,
       scan: old ? old.scan : {coil: {start: 0, count: 24}, discrete: {start: 0, count: 16},
         holding: {start: 0, count: 20}, input: {start: 0, count: 20}},
       watch: old ? old.watch : []

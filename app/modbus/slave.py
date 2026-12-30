@@ -37,6 +37,7 @@ class Slave:
         self.unit_id = int(cfg["unitId"])
         self.port = int(cfg["port"])
         self.protocol = cfg.get("protocol", "tcp")
+        self.rtu_crc_check = cfg.get("rtuCrcCheck", True) is not False
         self.lock = threading.Lock()
         self.store = {}
         for area in AREAS:

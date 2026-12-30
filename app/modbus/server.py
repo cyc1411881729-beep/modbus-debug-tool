@@ -40,6 +40,14 @@ class PortServer:
         self.sock = srv
         self.thread = None
 
+    def _crc_check_for(self, unit):
+        """该 Unit 的从站是否校验 RTU CRC。广播（0）看本端口任一从站：
+        有从站关了校验就接受。未知 Unit 按校验处理（丢弃）。"""
+        if unit == 0:
+            return all(sl.rtu_crc_check for sl in self.slaves_by_unit.values())
+        slave = self.slaves_by_unit.get(unit)
+        return slave.rtu_crc_check if slave is not None else True
+
     def _proto_label(self):
         return {"rtu": "TCP 转 RTU", "both": "TCP+RTU 双协议（自动识别）"}.get(
             self.protocol, "标准 Modbus TCP")
@@ -262,10 +270,14 @@ class PortServer:
                     pass
                 conn.settimeout(None)
                 frame = head + extra
-                if len(frame) < 4 or crc16(frame[:-2]) != frame[-2:]:
+                if len(frame) < 4 or (crc16(frame[:-2]) != frame[-2:]
+                                      and self._crc_check_for(unit)):
                     log("error", "收到 CRC 不对的 RTU 报文来自 %s，丢弃不回包" % peer,
                         hexs(frame), port=self.port)
                     continue
+                if crc16(frame[:-2]) != frame[-2:]:
+                    log("error", "收到 CRC 不对的 RTU 报文来自 %s（Unit %d 已关闭 CRC 校验，照常应答）"
+                        % (peer, unit), hexs(frame), port=self.port)
                 resp = self._dispatch(unit, bytes([fc]), peer, frame, proto="RTU", conn=conn)
                 if resp is not None:
                     out = bytes([unit]) + resp
@@ -273,9 +285,14 @@ class PortServer:
                     conn.sendall(out)
                 continue
             if crc16(frame[:-2]) != frame[-2:]:
-                log("error", "收到 CRC 不对的 RTU 报文来自 %s，丢弃不回包" % peer,
-                    hexs(frame), port=self.port)
-                continue
+                if self._crc_check_for(unit):
+                    log("error", "收到 CRC 不对的 RTU 报文来自 %s，丢弃不回包" % peer,
+                        hexs(frame), port=self.port)
+                    continue
+                slave = self.slaves_by_unit.get(unit)
+                log("error", "收到 CRC 不对的 RTU 报文来自 %s（Unit %d 已关闭 CRC 校验，照常应答，应答 CRC 正常计算）"
+                    % (peer, unit), hexs(frame),
+                    slave_id=slave.id if slave else None, port=self.port)
             pdu = frame[1:-2]
             resp = self._dispatch(unit, pdu, peer, frame, proto="RTU", conn=conn)
             if resp is None:
@@ -328,8 +345,7 @@ class PortServer:
                 log("frame", "发送响应 [%s] -> %s Unit %d FC%02d" % (proto, peer, unit, resp[0]),
                     hexs(out), slave_id=slave.id if slave else None, port=self.port)
 
-    @staticmethod
-    def _try_parse_both(buf):
+    def _try_parse_both(self, buf):
         """返回 (consumed, unit, pdu, frame, proto, tid)；数据不够返回 None；
         pdu=None 表示丢弃 consumed 个垃圾字节。"""
         if len(buf) < 2:
@@ -344,6 +360,16 @@ class PortServer:
         if rtu_len and len(buf) >= rtu_len and crc16(buf[:rtu_len - 2]) == buf[rtu_len - 2:rtu_len]:
             frame = buf[:rtu_len]
             return rtu_len, frame[0], frame[1:-2], frame, "RTU", 0
+        # 该 Unit 关闭了 CRC 校验：帧长对、功能码已知、且不像 MBAP 头时，
+        # CRC 不对也按 RTU 接受（双协议端口下关校验的取舍）
+        if rtu_len and len(buf) >= rtu_len and not self._crc_check_for(buf[0]):
+            looks_mbap = len(buf) >= 7 and struct.unpack(">H", buf[2:4])[0] == 0 \
+                and 2 <= struct.unpack(">H", buf[4:6])[0] <= 260
+            if not looks_mbap:
+                frame = buf[:rtu_len]
+                log("error", "收到 CRC 不对的 RTU 报文（Unit %d 已关闭 CRC 校验，照常应答）"
+                    % frame[0], hexs(frame), port=self.port)
+                return rtu_len, frame[0], frame[1:-2], frame, "RTU", 0
         # Modbus TCP：MBAP 协议标识必须为 0，长度 2~260，PDU 功能码合理
         if len(buf) >= 7:
             tid, pid, length, unit = struct.unpack(">HHHB", buf[:7])

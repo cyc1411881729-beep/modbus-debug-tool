@@ -19,23 +19,24 @@ def set_manager(manager):
     _manager = manager
 
 
-# 主站每点位最后修改（成功写入）/读取（成功读到）时间：key=(master_id, area, addr)
+# 主站每点位最后修改（成功写入）/读取（成功读到）时间：
+# key=(master_id, area, unit_id, addr)——同地址不同 Unit 是不同点位
 _point_times = {}
 _point_times_lock = threading.Lock()
 
 
-def _mark_point_time(master_id, area, addr, kind, ts=None):
+def _mark_point_time(master_id, area, addr, kind, ts=None, unit_id=1):
     if not master_id:
         return
     with _point_times_lock:
-        entry = _point_times.setdefault((master_id, area, addr),
+        entry = _point_times.setdefault((master_id, area, unit_id, addr),
                                         {"modified": None, "read": None})
         entry[kind] = time.time() if ts is None else ts
 
 
 def point_times_snapshot():
     with _point_times_lock:
-        return {"%s:%s:%d" % k: dict(v) for k, v in _point_times.items()}
+        return {"%s:%s:%d:%d" % k: dict(v) for k, v in _point_times.items()}
 
 
 _tid_counter = [0]
@@ -60,7 +61,10 @@ def sanitize_conn(raw):
         "name": _safe_name(raw.get("name"), "连接"),
         "host": host,
         "port": int(round(_num(raw.get("port"), 502, 1, 65535))),
-        "unitId": int(round(_num(raw.get("unitId"), 1, 0, 247))),
+        # Unit 在点位上：请求时 conn.unitId 是本次请求的站号；
+        # 没带时用设备默认站号（旧配置设备 unitId 迁移来的 defaultUnitId）
+        "unitId": int(round(_num(raw.get("unitId"),
+                                 _num(raw.get("defaultUnitId"), 1, 0, 247), 0, 247))),
         "protocol": "rtu" if raw.get("protocol") == "rtu" else "tcp",
         "timeoutSec": _num(raw.get("timeoutSec"), 3, 0.5, 30),
     }
@@ -330,7 +334,7 @@ class _LongConn:
         self.connect_count += 1
         threading.Thread(target=self._reader_loop, args=(sock, gen), daemon=True,
                          name="master-reader-%s" % self.key).start()
-        log("conn", "主站长连接上线 -> %s:%d（%s，第 %d 次连接，同 IP:端口的不同 Unit 设备共用；"
+        log("conn", "主站长连接上线 -> %s:%d（%s，第 %d 次连接，同连接下不同 Unit 的点位共用；"
                     "后台持续读取，网关广播会实时记日志）"
             % (self.conn["host"], self.conn["port"],
                "TCP 转 RTU" if self.conn["protocol"] == "rtu" else "标准 Modbus TCP",
@@ -394,8 +398,8 @@ class _LongConn:
         """丢弃不匹配/广播帧立即记日志（收到消息就打印，不限流合并）。"""
         self.dropped += 1
         who = conn or self.conn
-        log("frame", "主站 %s（Unit %d）收到广播/不匹配数据并丢弃：%s（连接保持）"
-            % (who["name"], who["unitId"], reason), hexs(frame), **_log_scope(who))
+        log("frame", "主站 %s 收到广播/不匹配数据并丢弃：%s（连接保持）"
+            % (who["name"], reason), hexs(frame), **_log_scope(who))
 
     def _flush_garbage(self):
         with self.io_lock:
@@ -598,11 +602,10 @@ def master_test(raw_conn):
         state = entry.state
     log("conn", "主站调试 测试连接 %s %s:%d 成功（长连接保持，%d ms）"
         % (conn["name"], conn["host"], conn["port"], ms), **_log_scope(conn))
-    return {"text": "连接成功：%s:%d 长连接已建立并保持（%d ms）。协议 %s，Unit ID %d，"
-                    "扫描/轮询/写入都复用这条连接。"
+    return {"text": "连接成功：%s:%d 长连接已建立并保持（%d ms）。协议 %s，"
+                    "扫描/轮询/写入都复用这条连接，站号在点位上（1!10001）。"
             % (conn["host"], conn["port"], ms,
-               "TCP 转 RTU" if conn["protocol"] == "rtu" else "标准 Modbus TCP",
-               conn["unitId"]),
+               "TCP 转 RTU" if conn["protocol"] == "rtu" else "标准 Modbus TCP"),
             "error": False, "connState": state}
 
 
@@ -624,7 +627,7 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False, detail=""):
     is_write = fc in (5, 6, 15, 16)
     if unit == 0 and not is_write:
         result["requestHex"] = ""
-        result["text"] = "Unit ID 0 是广播地址，只能写、不能读。把连接的 Unit ID 改成从站站号再读。"
+        result["text"] = "Unit ID 0 是广播地址，只能写、不能读。把点位的站号改成从站站号再读。"
         result["error"] = True
         log("error", "%s %s：%s" % (label, conn["name"], result["text"]), **scope)
         return result
@@ -661,7 +664,7 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False, detail=""):
             if unit == 0:
                 now = time.time()
                 for area, taddr, _v in write_targets(pdu):
-                    _mark_point_time(conn.get("id"), area, taddr, "modified", now)
+                    _mark_point_time(conn.get("id"), area, taddr, "modified", now, unit)
                 result["responseHex"] = "—（广播无响应）"
                 result["text"] = "广播写已发送到 %s:%d（Unit ID 0 从站不回响应）" % (conn["host"], conn["port"])
                 result["connState"] = entry.state
@@ -680,10 +683,10 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False, detail=""):
                 if fc in (1, 2, 3, 4):
                     qty = struct.unpack(">H", pdu[3:5])[0] if len(pdu) >= 5 else len(values)
                     for i in range(min(qty, len(values))):
-                        _mark_point_time(conn.get("id"), FC_AREA[fc], addr + i, "read", now)
+                        _mark_point_time(conn.get("id"), FC_AREA[fc], addr + i, "read", now, unit)
                 elif is_write:
                     for area, taddr, _v in write_targets(pdu):
-                        _mark_point_time(conn.get("id"), area, taddr, "modified", now)
+                        _mark_point_time(conn.get("id"), area, taddr, "modified", now, unit)
             result["responseHex"] = hexs(resp_frame)
             result["text"] = text
             result["error"] = is_error
@@ -754,56 +757,80 @@ def master_scan(raw_conn, area, start, count, poll=False):
     return result
 
 
-def master_read_points(raw_conn, area, addresses, poll=False):
-    """一次请求读多个点位（同间隔轮询合并用）。
+def master_read_points(raw_conn, area, addresses=None, poll=False, points=None):
+    """一次读多个点位（同间隔轮询合并用），按 Unit 分组发请求。
 
-    地址排序去重后分段：相邻点位间隔不大（寄存器 ≤32、位 ≤256）且整段
-    不超过协议上限（寄存器 125、位 2000）时合并成一次批量读请求，
-    中间地址一并读回但只取需要的点位，不会错位；间隔太大自动分段，
-    避免读到网关未映射的地址整段报错。日志注明一次请求读了几个点位。
+    points: [{"unitId": 1, "address": 10}, ...]（新写法，点位带站号）；
+    addresses: [10, 11] 旧写法，站号用 conn.unitId。
+    同 Unit 同区地址排序去重后分段：相邻间隔不大（寄存器 ≤32、位 ≤256）
+    且整段不超过协议上限（寄存器 125、位 2000）时合并成一次批量读，
+    中间地址一并读回但只取需要的点位；间隔太大自动分段。
+    返回 values 键为 "unit:address"，同时保留旧的 "address" 键兼容。
     """
     if area not in AREAS:
         raise ValueError("区域不对")
-    addrs = sorted({int(a) for a in (addresses or [])})
-    if not addrs:
+    base_conn = sanitize_conn(raw_conn)
+    wanted = []  # [(unit, addr)]
+    if points:
+        for pt in points:
+            if not isinstance(pt, dict):
+                raise ValueError("点位格式不对")
+            unit = int(round(_num(pt.get("unitId"), base_conn["unitId"], 0, 247)))
+            wanted.append((unit, int(pt.get("address", 0))))
+    else:
+        wanted = [(base_conn["unitId"], int(a)) for a in (addresses or [])]
+    wanted = sorted(set(wanted))
+    if not wanted:
         raise ValueError("没有要读的点位")
-    if addrs[0] < 0 or addrs[-1] > 65535:
+    if wanted[0][1] < 0 or wanted[-1][1] > 65535:
         raise ValueError("地址要在 0~65535")
     max_qty = 2000 if area in BIT_AREAS else 125
     max_gap = 256 if area in BIT_AREAS else 32
-    segments = []  # [(start, [addr, ...]), ...]
-    for a in addrs:
-        if segments:
-            start, pts = segments[-1]
-            if a - pts[-1] - 1 <= max_gap and a - start + 1 <= max_qty:
-                pts.append(a)
-                continue
-        segments.append((a, [a]))
+    by_unit = {}
+    for unit, addr in wanted:
+        by_unit.setdefault(unit, []).append(addr)
     fc = AREA_READ_FC[area]
     values = {}
     requests, responses, texts, errors = [], [], [], []
-    for start, pts in segments:
-        count = pts[-1] - start + 1
-        pdu = struct.pack(">BHH", fc, start, count)
-        detail = ("一次请求读 %d 个%s点位（地址 %s）"
-                  % (len(pts), AREA_LABEL[area], ",".join(str(p) for p in pts))
-                  if len(pts) > 1 else "")
-        result = master_transact(raw_conn, fc, start, pdu,
-                                 "主站合并轮询" if len(pts) > 1 else "主站读取",
-                                 poll=poll, detail=detail)
-        requests.append(result["requestHex"])
-        responses.append(result["responseHex"])
-        texts.append(result["text"])
-        if result["error"]:
-            errors.append(result["text"])
-        else:
-            for a in pts:
-                idx = a - start
-                if idx < len(result["values"]):
-                    values[str(a)] = result["values"][idx]
-    return {"values": values, "area": area, "addresses": addrs,
-            "segments": [{"start": s, "count": pts[-1] - s + 1, "points": pts}
-                         for s, pts in segments],
+    segments_out = []
+    for unit in sorted(by_unit):
+        addrs = sorted(by_unit[unit])
+        segments = []
+        for a in addrs:
+            if segments:
+                start, pts = segments[-1]
+                if a - pts[-1] - 1 <= max_gap and a - start + 1 <= max_qty:
+                    pts.append(a)
+                    continue
+            segments.append((a, [a]))
+        conn = dict(base_conn, unitId=unit)
+        for start, pts in segments:
+            count = pts[-1] - start + 1
+            pdu = struct.pack(">BHH", fc, start, count)
+            detail = ("一次请求读 %d 个%s点位（Unit %d，地址 %s）"
+                      % (len(pts), AREA_LABEL[area], unit,
+                         ",".join(str(x) for x in pts))
+                      if len(pts) > 1 else "Unit %d" % unit)
+            result = master_transact(conn, fc, start, pdu,
+                                     "主站合并轮询" if len(pts) > 1 else "主站读取",
+                                     poll=poll, detail=detail)
+            requests.append(result["requestHex"])
+            responses.append(result["responseHex"])
+            texts.append(result["text"])
+            segments_out.append({"unitId": unit, "start": start,
+                                 "count": count, "points": pts})
+            if result["error"]:
+                errors.append(result["text"])
+            else:
+                for a in pts:
+                    idx = a - start
+                    if idx < len(result["values"]):
+                        values["%d:%d" % (unit, a)] = result["values"][idx]
+                        values[str(a)] = result["values"][idx]
+    return {"values": values, "area": area,
+            "points": [{"unitId": u, "address": a} for u, a in wanted],
+            "addresses": [a for _u, a in wanted],
+            "segments": segments_out,
             "requestHex": " | ".join(r for r in requests if r),
             "responseHex": " | ".join(r for r in responses if r),
             "text": "；".join(texts), "error": bool(errors)}

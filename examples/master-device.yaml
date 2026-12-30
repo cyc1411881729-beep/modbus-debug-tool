@@ -1,17 +1,14 @@
 # 主站设备示例：在网页「添加设备」里选主站，粘贴或导入这个文件。
+# 主站不填 Unit ID，站号在点位上（界面显示 1!40011）。
 device:
   type: master
   name: 示例主站
-  host: 127.0.0.1      # 要连接的从站 IP/主机名
+  host: 127.0.0.1      # 要连接的 IP/主机名
   port: 1502
-  unit_id: 3
+  default_unit_id: 1   # 新增点位时的默认站号
   protocol: tcp        # tcp=标准 Modbus TCP，rtu=TCP 转 RTU
   timeout_sec: 3
-  poll_interval_ms: 0
-  scan:
-    coil: {start: 0, count: 24}
-    discrete: {start: 0, count: 16}
-    holding: {start: 0, count: 20}
-    input: {start: 0, count: 20}
-  watch:
-    - {area: holding, address: 10, name: 产量计数器, poll_interval_ms: 0, decimals: 1, unit: 个}  # decimals 小数点：原始 250 显示 25.0
+  poll_interval_ms: 0  # 轮询间隔 ms，0=只轮询一次
+  watch:               # 默认点位为空，只有写了的才有
+    - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_ms: 0, decimals: 1, unit: 个}
+    - {area: discrete, address: "1!10001", name: 上限位开关, poll_interval_ms: 500}  # 也可写 Unit!参考地址

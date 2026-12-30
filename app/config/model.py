@@ -50,12 +50,14 @@ def default_scan():
 
 
 def default_master():
+    # 主站设备本身不带 Unit ID：Unit 在点位上（1!10001 写法），
+    # defaultUnitId 只是新增点位/手动发送时的默认站号。
     return {"id": "master-1", "name": "本机从站", "host": "127.0.0.1", "port": 502,
-            "unitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 0,
+            "defaultUnitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 0,
             "scan": default_scan(),
-            "watch": [{"id": "watch-1", "area": "holding", "address": 10,
+            "watch": [{"id": "watch-1", "area": "holding", "unitId": 1, "address": 10,
                        "name": "产量计数器", "pollIntervalMs": 0},
-                      {"id": "watch-2", "area": "coil", "address": 3,
+                      {"id": "watch-2", "area": "coil", "unitId": 1, "address": 3,
                        "name": "报警灯", "pollIntervalMs": 500}]}
 
 
@@ -71,6 +73,10 @@ def sanitize_master(m, seen_ids):
             "start": int(round(_num(sr.get("start"), scan[area]["start"], 0, 65535))),
             "count": int(round(_num(sr.get("count"), scan[area]["count"], 1, max_count))),
         }
+    # 旧配置主站设备上的 unitId 迁移：作为点位默认站号，
+    # 旧点位没写 unitId 的都归到这个站号，不丢设置。
+    legacy_unit = m.get("unitId", m.get("defaultUnitId", 1))
+    default_unit = int(round(_num(legacy_unit, 1, 0, 247)))
     watch = []
     seen_watch = set()
     seen_watch_ids = set()
@@ -79,13 +85,15 @@ def sanitize_master(m, seen_ids):
             if not isinstance(w, dict) or w.get("area") not in AREAS:
                 continue
             address = int(round(_num(w.get("address"), 0, 0, 65535)))
-            key = (w["area"], address)
+            unit_id = int(round(_num(w.get("unitId"), default_unit, 0, 247)))
+            key = (unit_id, w["area"], address)
             if key in seen_watch:
                 continue
             seen_watch.add(key)
             watch.append({
                 "id": _safe_id(w.get("id"), seen_watch_ids),
                 "area": w["area"],
+                "unitId": unit_id,
                 "address": address,
                 "name": _safe_name(w.get("name"), ""),
                 "pollIntervalMs": int(round(_num(w.get("pollIntervalMs"), 0, 0, 3600000))),
@@ -98,10 +106,12 @@ def sanitize_master(m, seen_ids):
         "name": _safe_name(m.get("name"), "未命名连接"),
         "host": host,
         "port": int(round(_num(m.get("port"), 502, 1, 65535))),
-        "unitId": int(round(_num(m.get("unitId"), 1, 0, 247))),
+        # 新增点位/手动发送的默认站号（旧设备 unitId 迁移到这里）
+        "defaultUnitId": default_unit,
         "protocol": "rtu" if m.get("protocol") == "rtu" else "tcp",
         "timeoutSec": _num(m.get("timeoutSec"), 3, 0.5, 30),
-        # 开始轮询间隔：默认 0（只按点位自己的间隔；点位没设且这里也是 0 就不轮询）
+        # 开始轮询间隔 ms：默认 0。点位没设间隔时按它；两者都为 0
+        # 该点位只轮询一次（读一遍就停），不再是旧版的「不轮询」。
         "pollIntervalMs": _poll_ms(m.get("pollIntervalMs")),
         "scan": scan,
         "watch": watch,
@@ -140,6 +150,9 @@ def sanitize_config(raw):
             "unitId": unit_id,
             "port": port,
             "protocol": protocol,
+            # RTU 是否校验 CRC（默认校验；关掉后 CRC 不对的帧也应答，
+            # 应答帧 CRC 仍正常计算）。TCP 模式不受影响。
+            "rtuCrcCheck": s.get("rtuCrcCheck") is not False,
             "coilCount": int(round(_num(s.get("coilCount"), 0, 0, 65536))),
             "discreteCount": int(round(_num(s.get("discreteCount"), 0, 0, 65536))),
             "holdingCount": int(round(_num(s.get("holdingCount"), 0, 0, 65536))),
@@ -161,8 +174,9 @@ def sanitize_config(raw):
             continue
         slave = slave_by_id[slave_id]
         address = int(round(_num(p.get("address"), 0, 0, 65535)))
-        if address >= max(1, slave[COUNT_KEY[area]]):
-            continue
+        # counts 只是地址范围：已定义点位超出范围时自动扩，绝不丢点位
+        if slave[COUNT_KEY[area]] <= address:
+            slave[COUNT_KEY[area]] = address + 1
         key = (slave_id, area, address)
         if key in seen_points:
             continue

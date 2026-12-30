@@ -347,7 +347,8 @@ class Manager:
         """The simulated slave a master connection points at, if local."""
         if conn["host"].lower() not in LOCAL_HOSTS:
             return None
+        unit = conn.get("unitId", conn.get("defaultUnitId", 1))
         for slave in self.slaves.values():
-            if slave.port == conn["port"] and slave.unit_id == conn["unitId"]:
+            if slave.port == conn["port"] and slave.unit_id == unit:
                 return slave
         return None
