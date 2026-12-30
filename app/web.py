@@ -7,8 +7,11 @@ from . import PROGRAM_VERSION
 from .config.convert import (config_to_yaml, device_to_yaml, master_area_points_to_yaml,
                              master_device_to_yaml, masters_to_yaml, parse_import_text,
                              parse_master_points_yaml_full, parse_master_yaml,
-                             parse_masters_yaml, parse_slave_yaml)
-from .constants import AREA_LABEL, AREAS
+                             parse_masters_yaml, parse_slave_points_yaml_full,
+                             parse_slave_template_points, parse_slave_yaml,
+                             slave_area_points_to_yaml)
+from .config.templates import list_slave_templates, read_slave_template
+from .constants import AREA_LABEL, AREAS, COUNT_KEY
 from .config.yamlio import yaml_dump
 from .default_config import EMBEDDED_CONFIG
 from . import logs as logs_module
@@ -25,7 +28,7 @@ def slave_template_yaml(unit_id, port):
         "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU，both=同一端口同时支持两种（自动识别）\n"
         "# area: coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器\n"
         "# behavior: static 固定，或 {kind: increment, interval_sec: 5, step: 1, min: 0, max: 100} 自增（还有 decrement/random/toggle/sine）\n"
-        "# counts 只是地址范围（默认点位为空，只有 points 里写的才有）；rtu_crc_check 是否校验 RTU 的 CRC（默认 true）\n"
+        "# counts 只是地址范围（默认点位为空，只有 points 里写的才有）；rtu_crc_check 是否校验 RTU 的 CRC（默认 true）；auto_start 是否自动启动监听（默认 true）\n"
     )
     return header + yaml_dump({"device": {
         "type": "slave",
@@ -34,6 +37,7 @@ def slave_template_yaml(unit_id, port):
         "port": port,
         "protocol": "tcp",
         "rtu_crc_check": True,
+        "auto_start": True,
         "counts": {"coil": 0, "discrete": 0, "holding": 0, "input": 0},
         "points": [
             {"area": "coil", "address": 0, "name": "电机启动", "value": 1,
@@ -51,7 +55,7 @@ def master_template_yaml(port=502):
     header = (
         "# 用 YAML 添加主站设备：改下面的值，点「校验并添加」即可。也可以粘贴导出的主站设备 YAML，或导入 .yaml 文件。\n"
         "# host/port 是要连接的地址；主站设备不填 Unit ID，站号在点位上（界面显示 1!40011）\n"
-        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；poll_interval_ms 轮询间隔 ms（默认 0=只轮询一次）\n"
+        "# protocol: tcp=标准 Modbus TCP，rtu=TCP 转 RTU；poll_interval_ms 轮询间隔 ms（默认 0=只轮询一次，每条命令后等待）；auto_connect 是否自动连接（启动就连接并开始轮询，默认 false）\n"
         "# watch 是点位（默认空，只有写了的才有）：unit_id 站号，address 协议地址（0 起，也可写 \"1!40011\"），\n"
         "# 点位 poll_interval_ms 没设/为 0 按设备间隔，都为 0 只轮询一次；decimals 小数点；unit 工程单位\n"
     )
@@ -64,6 +68,7 @@ def master_template_yaml(port=502):
         "protocol": "tcp",
         "timeout_sec": 3,
         "poll_interval_ms": 0,
+        "auto_connect": False,
         "watch": [{"area": "holding", "unit_id": 1, "address": 10, "name": "产量计数器",
                    "poll_interval_ms": 0, "decimals": 0, "unit": ""}],
     }})
@@ -113,6 +118,14 @@ def create_app(manager):
         yaml: str = Field(max_length=5_000_000)
         area: str = "holding"  # 当前选中区，YAML 没写 area 时套用
 
+    class SlavePointsYamlRequest(BaseModel):
+        yaml: str = Field(max_length=5_000_000)
+        area: str = "holding"  # 当前选中区，YAML 没写 area 时套用
+
+    class SlaveFromTemplateRequest(BaseModel):
+        slave: dict[str, Any]  # 图形表单的从站字段（内部格式）
+        template: str = ""  # templates/ 下的模板文件名，空=不使用模板
+
     class SetValueRequest(BaseModel):
         slaveId: str
         area: str
@@ -156,6 +169,7 @@ def create_app(manager):
         addresses: list[int] = []
         points: list[dict[str, Any]] = []  # [{unitId, address}]，点位带站号
         poll: bool = False
+        intervalMs: int = 0  # 命令间隔：一条命令后等待再发下一条
 
     class MasterWriteRequest(BaseModel):
         conn: dict[str, Any]
@@ -319,6 +333,121 @@ def create_app(manager):
             return {"ok": True, "config": cfg, "warnings": warnings,
                     "imported": len(entries), "deleted": deleted,
                     "areaCounts": area_counts, "summary": summary}
+
+    @app.get("/api/slaves/{slave_id}/points.yaml",
+             summary="导出一台从站一个区的点位 YAML（从站点位区本区点位）")
+    def api_slave_points_yaml_export(slave_id: str, area: str = Query("holding")):
+        if area not in AREAS:
+            return fail("area 只能是 coil / discrete / holding / input")
+        slave = next((x for x in manager.config["slaves"] if x["id"] == slave_id), None)
+        if slave is None:
+            return fail("从站设备不存在", 404)
+        return PlainTextResponse(
+            slave_area_points_to_yaml(slave, manager.config["points"], area),
+            media_type="text/yaml; charset=utf-8",
+            headers={"Content-Disposition":
+                     'attachment; filename="slave_unit%d_%s_points.yaml"'
+                     % (slave["unitId"], area)})
+
+    @app.post("/api/slaves/{slave_id}/points-yaml",
+              summary="导入点位 YAML 到一台从站（文件涉及的区以导入为准替换，其他区不动）")
+    def api_slave_points_yaml_import(slave_id: str, req: SlavePointsYamlRequest):
+        if req.area not in AREAS:
+            raise ValueError("area 只能是 coil / discrete / holding / input。")
+        # 先整文件严格解析校验，非法直接报错、不写配置（前端保留粘贴文本）
+        entries, areas = parse_slave_points_yaml_full(req.yaml, default_area=req.area)
+        with manager.lock:
+            current = json.loads(json.dumps(manager.config))
+            slave = next((x for x in current["slaves"] if x["id"] == slave_id), None)
+            if slave is None:
+                raise ValueError("要导入点位的从站设备不存在了，刷新页面再试")
+            old_in_areas = [pt for pt in current["points"]
+                            if pt["slaveId"] == slave_id and pt["area"] in areas]
+            imported_keys = {(e["area"], e["address"]) for e in entries}
+            deleted = sum(1 for pt in old_in_areas
+                          if (pt["area"], pt["address"]) not in imported_keys)
+            kept_ids = {(pt["area"], pt["address"]): pt["id"] for pt in old_in_areas}
+            new_points = []
+            for entry in entries:
+                point = dict(entry)
+                point["id"] = kept_ids.get((entry["area"], entry["address"])) or \
+                    "pt-" + "".join(random.choice(
+                        "abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8))
+                point["slaveId"] = slave_id
+                new_points.append(point)
+                # 地址范围自动扩到够用，绝不丢点位
+                ck = COUNT_KEY[entry["area"]]
+                if slave[ck] <= entry["address"]:
+                    slave[ck] = entry["address"] + 1
+            current["points"] = [pt for pt in current["points"]
+                                 if not (pt["slaveId"] == slave_id
+                                         and pt["area"] in areas)] + new_points
+            cfg, warnings = manager.apply_config(current, quiet=True)
+            area_counts = {}
+            for entry in entries:
+                area_counts[entry["area"]] = area_counts.get(entry["area"], 0) + 1
+            summary = "、".join("%s %d 个" % (AREA_LABEL[a], area_counts.get(a, 0))
+                                 for a in AREAS if a in areas) or "0 个"
+            log("config", "已导入点位 YAML 到从站「%s」：%s（替换导入，删除旧点位 %d 个，"
+                "文件没涉及的区不动）" % (slave["name"], summary, deleted),
+                slave_id=slave["id"], port=slave["port"])
+            return {"ok": True, "config": cfg, "warnings": warnings,
+                    "imported": len(entries), "deleted": deleted,
+                    "areaCounts": area_counts, "summary": summary}
+
+    @app.get("/api/slave-templates",
+             summary="新增从站可选的点位模板（项目根 templates/ 目录）")
+    def api_slave_templates():
+        return {"templates": list_slave_templates()}
+
+    @app.post("/api/slaves/from-template",
+              summary="新建从站并套用点位模板（template 为空则空点位）")
+    def api_slave_from_template(req: SlaveFromTemplateRequest):
+        entries = []
+        if req.template:
+            entries = parse_slave_template_points(read_slave_template(req.template))
+        with manager.lock:
+            current = json.loads(json.dumps(manager.config))
+            slave = dict(req.slave or {})
+            slave["id"] = "slave-" + "".join(
+                random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
+                for _ in range(8))
+            # 先用 sanitize 校验从站字段（unit/port/协议/开关）
+            probe = {"version": 1, "webPort": current.get("webPort", 8080),
+                     "slaves": [slave], "points": [], "masters": []}
+            from .config.model import sanitize_config as _sanitize
+            slave = _sanitize(probe)["slaves"][0]
+            dup = next((x for x in current["slaves"]
+                        if x["unitId"] == slave["unitId"]
+                        and x["port"] == slave["port"]), None)
+            if dup:
+                raise ValueError("端口 %d 上已经有 Unit ID %d 的从站「%s」。"
+                                 "同端口换 unit_id，或换 port。"
+                                 % (slave["port"], slave["unitId"], dup["name"]))
+            points = []
+            for entry in entries:
+                point = dict(entry)
+                point["id"] = "pt-" + "".join(
+                    random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
+                    for _ in range(8))
+                point["slaveId"] = slave["id"]
+                points.append(point)
+                ck = COUNT_KEY[entry["area"]]
+                if slave[ck] <= entry["address"]:
+                    slave[ck] = entry["address"] + 1
+            current["slaves"].append(slave)
+            current["points"].extend(points)
+            current["ui"]["slaveId"] = slave["id"]
+            cfg, warnings = manager.apply_config(current, quiet=True)
+            counts, summary = point_counts(points)
+            log("config", "已添加从站「%s」Unit %d 端口 %d%s（点位：%s）"
+                % (slave["name"], slave["unitId"], slave["port"],
+                   "，套用模板 templates/%s" % req.template if req.template else "",
+                   summary),
+                slave_id=slave["id"], port=slave["port"])
+            return {"ok": True, "config": cfg, "warnings": warnings,
+                    "slaveId": slave["id"], "pointCounts": counts,
+                    "summary": summary, "template": req.template}
 
     @app.get("/api/logs", summary="增量拉取日志（带 slaveId/masterId 和时间戳）")
     def api_logs(since: int = 0):
@@ -625,7 +754,7 @@ def create_app(manager):
     @app.post("/api/master/read-points",
               summary="主站调试：一次读多个点位（同间隔同 Unit 合并，points 带站号）")
     def api_master_read_points(req: MasterReadPointsRequest):
-        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll, points=req.points)
+        return master_read_points(req.conn, req.area, req.addresses, poll=req.poll, points=req.points, interval_ms=req.intervalMs)
 
     @app.post("/api/master/write", summary="主站调试：写线圈/保持寄存器")
     def api_master_write(req: MasterWriteRequest):

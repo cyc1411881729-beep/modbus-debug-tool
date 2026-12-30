@@ -25,6 +25,13 @@ class PortServer:
         self.lock = threading.Lock()
         self.stopped = False
         self._started = False
+        # 运行数据统计（本次运行累计，重连不清零，程序重启清零）：
+        # 端口级连接计数 + 按 Unit 分列的帧/字节统计
+        self.accept_count = 0
+        self.disconnect_count = 0
+        self.last_connect_at = None
+        self.last_disconnect_at = None
+        self.stats_by_unit = {}
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -39,6 +46,43 @@ class PortServer:
         srv.settimeout(0.5)
         self.sock = srv
         self.thread = None
+
+    def _stats(self, unit):
+        return self.stats_by_unit.setdefault(unit, {
+            "bytesSent": 0, "bytesRecv": 0, "framesSent": 0, "framesRecv": 0,
+            "requests": 0, "responses": 0, "exceptions": 0,
+            "lastSentAt": None, "lastRecvAt": None})
+
+    def stats_snapshot(self, unit):
+        """某从站（Unit）的运行数据：在线/上线时间/收发量/最近收发等。"""
+        now = time.time()
+        with self.lock:
+            infos = [dict(v) for v in self.conn_info.values()]
+            stats = dict(self._stats(unit))
+        mine = [i for i in infos if i.get("unit") == unit]
+        peers = mine or infos  # 还没收到该 Unit 帧时显示本端口连接
+        connected_at = min((i["connected_at"] for i in peers), default=None)
+        return dict(stats,
+                    listening=not self.stopped,
+                    online=bool(infos),
+                    connections=len(infos),
+                    unitConnections=len(mine),
+                    connectedAt=connected_at,
+                    onlineSec=int(now - connected_at) if connected_at else 0,
+                    acceptCount=self.accept_count,
+                    disconnects=self.disconnect_count,
+                    lastConnectAt=self.last_connect_at,
+                    lastDisconnectAt=self.last_disconnect_at)
+
+    def _send(self, conn, frame, unit, resp):
+        conn.sendall(frame)
+        stats = self._stats(unit)
+        stats["bytesSent"] += len(frame)
+        stats["framesSent"] += 1
+        stats["responses"] += 1
+        stats["lastSentAt"] = time.time()
+        if resp and resp[0] & 0x80:
+            stats["exceptions"] += 1
 
     def _crc_check_for(self, unit):
         """该 Unit 的从站是否校验 RTU CRC。广播（0）看本端口任一从站：
@@ -107,6 +151,8 @@ class PortServer:
                 continue
             except OSError:
                 break
+            self.accept_count += 1
+            self.last_connect_at = time.time()
             with self.lock:
                 self.conns.add(conn)
                 self.conn_info[conn] = {"ip": addr[0], "port": addr[1],
@@ -125,6 +171,11 @@ class PortServer:
                     if proto:
                         info["protocol"] = proto
         is_write = fc in (5, 6, 15, 16)
+        stats = self._stats(unit)
+        stats["bytesRecv"] += len(raw_frame)
+        stats["framesRecv"] += 1
+        stats["requests"] += 1
+        stats["lastRecvAt"] = time.time()
         slave = self.slaves_by_unit.get(unit)
         log(["write", "frame"] if is_write else ["frame"],
             "收到请求 %s -> 端口 %d Unit %d%s [%s] %s"
@@ -205,6 +256,8 @@ class PortServer:
         except (ConnectionError, OSError):
             pass
         finally:
+            self.disconnect_count += 1
+            self.last_disconnect_at = time.time()
             with self.lock:
                 self.conns.discard(conn)
                 self.conn_info.pop(conn, None)
@@ -231,7 +284,7 @@ class PortServer:
             if resp is None:
                 continue
             frame = struct.pack(">HHHB", tid, pid, len(resp) + 1, unit) + resp
-            conn.sendall(frame)
+            self._send(conn, frame, unit, resp)
             if not (resp[0] & 0x80):
                 slave = self.slaves_by_unit.get(unit)
                 log("frame", "发送响应 -> %s Unit %d FC%02d" % (peer, unit, resp[0]),
@@ -282,7 +335,7 @@ class PortServer:
                 if resp is not None:
                     out = bytes([unit]) + resp
                     out += crc16(out)
-                    conn.sendall(out)
+                    self._send(conn, out, unit, resp)
                 continue
             if crc16(frame[:-2]) != frame[-2:]:
                 if self._crc_check_for(unit):
@@ -299,7 +352,7 @@ class PortServer:
                 continue
             out = bytes([unit]) + resp
             out += crc16(out)
-            conn.sendall(out)
+            self._send(conn, out, unit, resp)
             if not (resp[0] & 0x80):
                 slave = self.slaves_by_unit.get(unit)
                 log("frame", "发送响应 -> %s Unit %d FC%02d" % (peer, unit, resp[0]),
@@ -339,7 +392,7 @@ class PortServer:
             else:
                 out = bytes([unit]) + resp
                 out += crc16(out)
-            conn.sendall(out)
+            self._send(conn, out, unit, resp)
             if not (resp[0] & 0x80):
                 slave = self.slaves_by_unit.get(unit)
                 log("frame", "发送响应 [%s] -> %s Unit %d FC%02d" % (proto, peer, unit, resp[0]),

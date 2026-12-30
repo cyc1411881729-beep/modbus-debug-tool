@@ -8,7 +8,8 @@ device:
   default_unit_id: 1   # 新增点位时的默认站号
   protocol: tcp        # tcp=标准 Modbus TCP，rtu=TCP 转 RTU
   timeout_sec: 3
-  poll_interval_ms: 0  # 轮询间隔 ms，0=只轮询一次
+  poll_interval_ms: 0  # 轮询间隔 ms，0=只轮询一次（>0 为每条命令发完、收到响应后等待的时间）
+  auto_connect: false  # 是否自动连接：true 时程序启动就连接并开始轮询
   watch:               # 默认点位为空，只有写了的才有
     - {area: holding, unit_id: 1, address: 10, name: 产量计数器, poll_interval_ms: 0, decimals: 1, unit: 个}
     - {area: discrete, address: "1!10001", name: 上限位开关, poll_interval_ms: 500}  # 也可写 Unit!参考地址

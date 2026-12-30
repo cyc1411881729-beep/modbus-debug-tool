@@ -18,6 +18,14 @@ from .server import PortServer
 from .slave import Slave
 
 
+def _slave_templates():
+    from ..config.templates import list_slave_templates
+    try:
+        return list_slave_templates()
+    except OSError:
+        return []
+
+
 class Manager:
     def __init__(self, host, config_path):
         self.host = host
@@ -90,6 +98,8 @@ class Manager:
             old_cfg = self.config
             wanted = {}
             for s in cfg["slaves"]:
+                if s.get("autoStart") is False:
+                    continue  # 不自动启动监听的从站不占端口
                 prev = wanted.get(s["port"])
                 # 同端口混 tcp/rtu 或任一 both -> 端口双协议自动识别
                 wanted[s["port"]] = s["protocol"] if prev in (None, s["protocol"]) else "both"
@@ -170,6 +180,8 @@ class Manager:
                         log("error", "端口 %d 切换协议后监听失败：%s" % (port, e), port=port)
             by_port = {}
             for slave in new_slaves.values():
+                if slave.cfg.get("autoStart") is False:
+                    continue  # 关了自动启动监听：同端口也不应答
                 by_port.setdefault(slave.port, {})[slave.unit_id] = slave
             for port, srv in self.port_servers.items():
                 srv.slaves_by_unit = by_port.get(port, {})
@@ -179,8 +191,10 @@ class Manager:
             self.slaves = new_slaves
             self.config = cfg
             # 主站长连接：关掉已删除/参数已变的连接，其余保持不断开
-            from .master import sync_pool
+            from .master import sync_auto_poll, sync_pool
             sync_pool(cfg["masters"])
+            # 自动连接：开了 autoConnect 的主站启动/保存后自动连接并轮询
+            sync_auto_poll(cfg["masters"])
             if persist:
                 try:
                     tmp = self.config_path + ".tmp"
@@ -238,11 +252,22 @@ class Manager:
                             if modified is not None or last_read is not None:
                                 times["%s:%s:%d" % (slave.id, area, addr)] = {
                                     "modified": modified, "read": last_read}
-            from .master import connection_status, point_times_snapshot
+            from .master import (auto_poll_status, connection_status,
+                                 point_times_snapshot, point_values_snapshot)
             slave_conns = {}
+            slave_stats = {}
             for slave in self.slaves.values():
                 srv = self.port_servers.get(slave.port)
                 slave_conns[slave.id] = srv.connections_snapshot() if srv else []
+                if slave.cfg.get("autoStart") is False:
+                    base = srv.stats_snapshot(slave.unit_id) if srv else {}
+                    slave_stats[slave.id] = dict(
+                        base, listening=False, online=False, connections=0,
+                        connectedAt=None, onlineSec=0)
+                else:
+                    slave_stats[slave.id] = (srv.stats_snapshot(slave.unit_id)
+                                             if srv else {"listening": False,
+                                                          "online": False})
             return {
                 "version": PROGRAM_VERSION,
                 "webPort": self.web_port,
@@ -253,11 +278,15 @@ class Manager:
                 "values": values,
                 "times": times,
                 "masterTimes": point_times_snapshot(),
+                "masterValues": point_values_snapshot(),
+                "masterAuto": auto_poll_status(),
                 "masterConns": connection_status(),
                 "slaveConns": slave_conns,
+                "slaveStats": slave_stats,
                 "configFile": self.config_path,
                 "logFile": logs_module.LOGGER.path if logs_module.LOGGER else "",
                 "portErrors": {str(k): v for k, v in self.port_errors.items()},
+                "slaveTemplates": _slave_templates(),
             }
 
     def test_slave_port(self, port, existing_id=None):
@@ -339,7 +368,8 @@ class Manager:
             if self.running:
                 now = time.monotonic()
                 for slave in list(self.slaves.values()):
-                    if slave.id not in self.paused_slaves:
+                    if slave.id not in self.paused_slaves \
+                            and slave.cfg.get("autoStart") is not False:
                         slave.tick(now)
             time.sleep(0.1)
 

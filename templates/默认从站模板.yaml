@@ -1,0 +1,124 @@
+# 默认从站模板：新增从站时默认选中，按这里的点位生成新从站。
+# 设备名称 / Unit ID / 端口 / 协议以新建表单填写的为准，这里只取 points 点位。
+# 自己加模板：把 .yaml 文件放进项目根 templates/ 目录，刷新页面就能在
+# 「新增从站」里选到；格式照这个文件改即可（也可以只写 points: 列表）。
+#
+# 点位字段说明：
+#   area      区：coil 线圈 / discrete 离散输入 / holding 保持寄存器 / input 输入寄存器
+#   address   协议地址（0 起；线圈 0 对应参考地址 00001，保持 0 对应 40001）
+#   name      点位名称（卡片显示）
+#   value     初始值（位区 0=OFF / 1=ON；寄存器 0~65535）
+#   writable  主站可写（true 可写；false 只读，主站写入会被拒绝。
+#             离散输入/输入寄存器本来就只读，写 true 也会被当只读）
+#   decimals  小数点位数（寄存器区）：显示值 = 原始值 / 10^decimals，
+#             如原始 250、decimals 1 显示 25.0；位区不用写
+#   unit      工程单位（如 ℃、个、rpm）；位区不用写
+#   behavior  模拟行为：
+#             static    固定值（直接写 behavior: static）
+#             toggle    定时翻转 ON/OFF（位区）
+#             increment 定时自增，到 max 回绕到 min
+#             decrement 定时自减，到 min 回绕到 max
+#             random    定时在 min~max 随机
+#             sine      正弦变化，在 min~max 之间按周期平滑变化
+#             非固定写成 {kind: 行为, interval_sec: 间隔/周期秒,
+#                         step: 每次变化量, min: 下限, max: 上限}
+device:
+  type: slave
+  name: 模板从站            # 新建时以表单名称为准
+  unit_id: 1                # 新建时以表单 Unit ID 为准
+  port: 502                 # 新建时以表单端口为准
+  protocol: tcp             # 新建时以表单协议为准
+  rtu_crc_check: true       # RTU 是否校验 CRC（新建时以表单为准）
+  auto_start: true          # 是否自动启动监听（新建时以表单为准）
+  counts: {coil: 0, discrete: 0, holding: 0, input: 0}  # 地址范围，会自动扩到够用
+  points:
+    # ---- 线圈 coil（主站可写，FC01 读 / FC05、FC15 写）----
+    - area: coil
+      address: 0
+      name: 电机启动
+      value: 1
+      writable: true
+      behavior: static
+    - area: coil
+      address: 1
+      name: 急停状态（只读示例）
+      value: 0
+      writable: false
+      behavior: static
+    - area: coil
+      address: 2
+      name: 报警灯（翻转示例）
+      value: 0
+      writable: true
+      behavior: {kind: toggle, interval_sec: 2, step: 1, min: 0, max: 1}
+    # ---- 离散输入 discrete（主站只读，FC02 读）----
+    - area: discrete
+      address: 0
+      name: 上限位开关
+      value: 0
+      writable: false
+      behavior: static
+    - area: discrete
+      address: 1
+      name: 下限位开关（翻转示例）
+      value: 1
+      writable: false
+      behavior: {kind: toggle, interval_sec: 5, step: 1, min: 0, max: 1}
+    # ---- 保持寄存器 holding（主站可写，FC03 读 / FC06、FC16 写）----
+    - area: holding
+      address: 0
+      name: 温度设定值
+      value: 250
+      writable: true
+      decimals: 1
+      unit: ℃
+      behavior: static
+    - area: holding
+      address: 1
+      name: 压力实测（随机示例）
+      value: 320
+      writable: false
+      decimals: 2
+      unit: MPa
+      behavior: {kind: random, interval_sec: 3, step: 1, min: 300, max: 340}
+    - area: holding
+      address: 10
+      name: 产量计数器（自增示例）
+      value: 0
+      writable: true
+      decimals: 0
+      unit: 个
+      behavior: {kind: increment, interval_sec: 5, step: 1, min: 0, max: 100}
+    - area: holding
+      address: 11
+      name: 液位（自减示例）
+      value: 1200
+      writable: false
+      decimals: 0
+      unit: mm
+      behavior: {kind: decrement, interval_sec: 4, step: 5, min: 800, max: 1600}
+    - area: holding
+      address: 12
+      name: 转速（正弦示例）
+      value: 1450
+      writable: false
+      decimals: 0
+      unit: rpm
+      behavior: {kind: sine, interval_sec: 20, step: 1, min: 1400, max: 1500}
+    # ---- 输入寄存器 input（主站只读，FC04 读）----
+    - area: input
+      address: 0
+      name: 电流（随机示例）
+      value: 85
+      writable: false
+      decimals: 1
+      unit: A
+      behavior: {kind: random, interval_sec: 2, step: 1, min: 78, max: 92}
+    - area: input
+      address: 1
+      name: 电压
+      value: 3800
+      writable: false
+      decimals: 1
+      unit: V
+      behavior: static

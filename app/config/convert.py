@@ -52,7 +52,8 @@ def parse_unit_address(raw, area, default_unit=1):
 
 def point_to_yaml(p):
     out = {"area": p["area"], "address": p["address"], "name": p.get("name", ""),
-           "value": p.get("value", 0), "writable": bool(p.get("writable", True))}
+           "value": p.get("value", 0), "writable": bool(p.get("writable", True)),
+           "decimals": p.get("decimals", 0), "unit": p.get("unit", "")}
     b = p.get("behavior", {}) or {}
     if b.get("kind", "static") == "static":
         out["behavior"] = "static"
@@ -85,6 +86,7 @@ def slave_to_yaml(slave, points):
         "port": slave["port"],
         "protocol": slave["protocol"],
         "rtu_crc_check": slave.get("rtuCrcCheck", True),
+        "auto_start": slave.get("autoStart", True),
         "counts": {"coil": slave["coilCount"], "discrete": slave["discreteCount"],
                    "holding": slave["holdingCount"], "input": slave["inputCount"]},
         "points": [point_to_yaml(p) for p in own],
@@ -108,6 +110,7 @@ def master_to_yaml(m):
         "protocol": m["protocol"],
         "timeout_sec": timeout,
         "poll_interval_ms": m.get("pollIntervalMs", 0),
+        "auto_connect": bool(m.get("autoConnect", False)),
         "scan": {a: {"start": m["scan"][a]["start"], "count": m["scan"][a]["count"]}
                  for a in AREAS},
         "watch": [{"area": w["area"], "unit_id": w.get("unitId", 1),
@@ -143,7 +146,7 @@ def device_to_yaml(slave, points):
 
 def masters_to_yaml(masters):
     header = ("# 主站调试连接导出（YAML）：含轮询间隔和点位设置（只含配置里有的点位）\n"
-              "# poll_interval_ms: 开始轮询间隔（毫秒，默认 0）；点位没设间隔时按它，两者都为 0 只轮询一次\n"
+              "# poll_interval_ms: 轮询间隔（毫秒，默认 0=只轮询一次），是每条命令发完、收到响应后等待的时间；auto_connect: 是否自动连接（启动就连接并开始轮询）\n"
               "# 点位 unit_id 是站号（界面显示 1!40011），unit 是工程单位\n")
     return header + yaml_dump({"masters": [master_to_yaml(m) for m in masters]})
 
@@ -177,6 +180,8 @@ def _point_from_yaml(raw, slave_id):
         "name": raw.get("name", ""),
         "value": raw.get("value", 0),
         "writable": writable is not False and writable != 0 and writable != "false",
+        "decimals": _pick(raw, "decimals", "decimal_places", "小数点") or 0,
+        "unit": raw.get("unit", "") if isinstance(raw.get("unit"), str) else "",
         "behavior": behavior,
     }
 
@@ -194,6 +199,8 @@ def _slave_from_yaml(raw):
         "protocol": s.get("protocol", "tcp"),
         "rtuCrcCheck": _pick(s, "rtu_crc_check", "rtuCrcCheck", "crc_check") is not False
                        and _pick(s, "rtu_crc_check", "rtuCrcCheck", "crc_check") != "false",
+        "autoStart": _pick(s, "auto_start", "autoStart") is not False
+                     and _pick(s, "auto_start", "autoStart") != "false",
         "coilCount": _pick(counts, "coil") if _pick(counts, "coil") is not None else _pick(s, "coil_count", "coilCount") or 0,
         "discreteCount": _pick(counts, "discrete") if _pick(counts, "discrete") is not None else _pick(s, "discrete_count", "discreteCount") or 0,
         "holdingCount": _pick(counts, "holding") if _pick(counts, "holding") is not None else _pick(s, "holding_count", "holdingCount") or 0,
@@ -263,6 +270,8 @@ def _master_from_yaml(raw):
         "timeoutSec": _pick(m, "timeout_sec", "timeoutSec") or 3,
         "pollIntervalMs": (_pick(m, "poll_interval_ms", "pollIntervalMs")
                            if _pick(m, "poll_interval_ms", "pollIntervalMs") is not None else 0),
+        "autoConnect": _pick(m, "auto_connect", "autoConnect") is True
+                       or _pick(m, "auto_connect", "autoConnect") == "true",
         "scan": scan,
         "watch": watch,
     }
@@ -674,3 +683,139 @@ def parse_master_points_yaml_full(text, default_area=None, default_unit=1):
                         "name": name, "pollIntervalMs": poll,
                         "decimals": decimals, "unit": unit})
     return entries, areas
+
+
+def slave_area_points_to_yaml(slave, points, area):
+    """只导出一台从站、一个区配置里实际定义的点位（与主站本区对称）。"""
+    if area not in AREAS:
+        raise ValueError("area 只能是 coil / discrete / holding / input。")
+    own = sorted([p for p in points
+                  if p["slaveId"] == slave["id"] and p["area"] == area],
+                 key=lambda p: p["address"])
+    header = (
+        "# 从站本区点位导出：设备「%s」（Unit ID %d，端口 %d），%s区（area: %s），共 %d 个点位\n"
+        "# 只含这个区配置里有的点位，不含设备参数和其他区的点位。\n"
+        "# 导入：在从站点位区点「导入点位 YAML」，导入到当前从站；这个区的点位\n"
+        "# 以导入文件为准（先删现有本区点位再导入），其他区点位不动。\n"
+        "# value 初始值；writable 主站可写（false=只读）；decimals 小数点；unit 工程单位；\n"
+        "# behavior: static 固定 / toggle 翻转 / increment 自增 / decrement 自减 /\n"
+        "#   random 随机 / sine 正弦，非固定写 {kind, interval_sec, step, min, max}\n"
+        % (slave["name"], slave["unitId"], slave["port"],
+           AREA_LABEL[area], area, len(own)))
+    doc = {"device_name": slave["name"], "area": area,
+           "points": [point_to_yaml(p) for p in own]}
+    return header + yaml_dump(doc)
+
+
+def parse_slave_points_yaml_full(text, default_area=None):
+    """从站本区点位 YAML -> (点位列表, 文件涉及的区集合)。
+
+    语义与主站本区导入一致：区集合含顶层 area（points 为空也可清空该区），
+    每条点位自带 area 也计入。整文件严格校验，失败抛 ValueError，
+    调用方不得写配置。点位字段：area/address/name/value/writable/
+    decimals/unit/behavior（kind/interval_sec/step/min/max）。
+    返回的点位不带 id/slaveId，由调用方补。
+    """
+    if default_area is not None and default_area not in AREAS:
+        raise ValueError("area 只能是 coil / discrete / holding / input。")
+    doc = yaml_load(text)
+    items = None
+    doc_area = None
+    if isinstance(doc, list):
+        items = doc
+    elif isinstance(doc, dict):
+        doc_area = _pick(doc, "area", "区")
+        for key in ("points", "items", "点位"):
+            if isinstance(doc.get(key), list):
+                items = doc[key]
+                break
+        if items is None and isinstance(doc.get("device"), dict):
+            device = doc["device"]
+            doc_area = doc_area if doc_area is not None else _pick(device, "area", "区")
+            if isinstance(device.get("points"), list):
+                items = device["points"]
+        if items is None and _pick(doc, "address", "addr", "地址") is not None:
+            items = [doc]
+    if items is None:
+        raise ValueError("没找到点位列表。YAML 应该像导出的那样有 points: 列表，"
+                         "每条写 area / address / name / value / writable / behavior。")
+    top_area = _area_from_raw(doc_area, default_area)
+    entries = []
+    areas = {top_area} if top_area else set()
+    seen = set()
+    kinds = ("static", "increment", "decrement", "random", "toggle", "sine")
+    for idx, raw in enumerate(items, 1):
+        if not isinstance(raw, dict):
+            raise ValueError("第 %d 条点位不是对象，应该写 address / name 等字段。" % idx)
+        area = _area_from_raw(_pick(raw, "area", "区"), top_area)
+        if not area:
+            raise ValueError("第 %d 条点位没写 area，也没有当前区可套用。" % idx)
+        address_raw = _pick(raw, "address", "addr", "地址")
+        if address_raw is None:
+            raise ValueError("第 %d 条点位缺 address（地址）。" % idx)
+        address = _strict_int(address_raw, "第 %d 条点位 address" % idx, 0, 65535)
+        if (area, address) in seen:
+            raise ValueError("点位重复：%s 地址 %d 写了两次。"
+                             % (AREA_LABEL[area], address))
+        seen.add((area, address))
+        bit = area in BIT_AREAS
+        value_raw = _pick(raw, "value", "值")
+        value = 0 if value_raw is None else _strict_int(
+            value_raw, "第 %d 条点位 value" % idx, 0, 1 if bit else 65535)
+        writable_raw = raw.get("writable", True)
+        if isinstance(writable_raw, str):
+            writable = writable_raw.strip().lower() not in ("false", "0", "no", "只读")
+        else:
+            writable = writable_raw is not False and writable_raw != 0
+        dec_raw = _pick(raw, "decimals", "decimal_places", "小数点")
+        decimals = 0 if dec_raw is None else _strict_int(
+            dec_raw, "第 %d 条点位 decimals" % idx, 0, 6)
+        unit_raw = _pick(raw, "unit", "单位")
+        unit = unit_raw.strip()[:16] if isinstance(unit_raw, str) else ""
+        if bit:
+            decimals, unit = 0, ""
+        behavior = _behavior_from_yaml(raw.get("behavior"))
+        kind_raw = str(behavior.get("kind", "static"))
+        kind = (BEHAVIOR_ALIASES.get(kind_raw.lower())
+                or BEHAVIOR_ALIASES.get(kind_raw))
+        if kind not in kinds:
+            raise ValueError("第 %d 条点位 behavior.kind「%s」看不懂，只能是 static 固定 / "
+                             "toggle 翻转 / increment 自增 / decrement 自减 / "
+                             "random 随机 / sine 正弦。" % (idx, kind_raw))
+        if bit and kind not in ("static", "toggle"):
+            raise ValueError("第 %d 条点位是%s（位区），behavior 只能是 static 固定或 "
+                             "toggle 翻转。" % (idx, AREA_LABEL[area]))
+        interval_raw = behavior.get("intervalSec", 5)
+        if isinstance(interval_raw, bool) or not isinstance(interval_raw, (int, float)) \
+                or not (0.2 <= interval_raw <= 86400):
+            raise ValueError("第 %d 条点位 behavior.interval_sec 要在 0.2~86400。" % idx)
+        step = _strict_int(behavior.get("step", 1),
+                           "第 %d 条点位 behavior.step" % idx, 1, 65535)
+        bmin = _strict_int(behavior.get("min", 0),
+                           "第 %d 条点位 behavior.min" % idx, 0, 65535)
+        bmax = _strict_int(behavior.get("max", 100),
+                           "第 %d 条点位 behavior.max" % idx, 0, 65535)
+        if bmin > bmax:
+            raise ValueError("第 %d 条点位 behavior.min 不能大于 max。" % idx)
+        name_raw = _pick(raw, "name", "名称")
+        name = "" if name_raw is None else str(name_raw).strip()[:60]
+        areas.add(area)
+        entries.append({
+            "area": area, "address": address, "name": name, "value": value,
+            "writable": writable, "decimals": decimals, "unit": unit,
+            "behavior": {"kind": kind, "intervalSec": interval_raw,
+                         "step": step, "min": bmin, "max": bmax},
+        })
+    return entries, areas
+
+
+def parse_slave_template_points(text):
+    """点位模板 YAML -> 点位列表（严格校验，同本区导入）。
+
+    模板两种写法都认：整台从站设备 YAML（device: 下带 points，
+    设备名/Unit/端口以新建表单为准，只取点位），或只有 points: 列表。
+    """
+    entries, _areas = parse_slave_points_yaml_full(text, default_area=None)
+    if not entries:
+        raise ValueError("模板里没有点位（points 为空）。")
+    return entries

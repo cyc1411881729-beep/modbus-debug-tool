@@ -34,6 +34,24 @@ def _mark_point_time(master_id, area, addr, kind, ts=None, unit_id=1):
         entry[kind] = time.time() if ts is None else ts
 
 
+# 主站每点位最近一次成功读到的值（自动连接轮询在后端跑，网页打开
+# 就能看到值，不用先点开始轮询）：key=(master_id, area, unit_id, addr)
+_point_values = {}
+
+
+def _mark_point_value(master_id, area, addr, value, unit_id=1):
+    if not master_id:
+        return
+    with _point_times_lock:
+        _point_values[(master_id, area, unit_id, addr)] = {
+            "value": value, "at": time.time()}
+
+
+def point_values_snapshot():
+    with _point_times_lock:
+        return {"%s:%s:%d:%d" % k: dict(v) for k, v in _point_values.items()}
+
+
 def point_times_snapshot():
     with _point_times_lock:
         return {"%s:%s:%d:%d" % k: dict(v) for k, v in _point_times.items()}
@@ -221,6 +239,20 @@ class _LongConn:
         self.dropped = 0
         self.last_error = ""
         self.closed = False
+        # 运行数据统计（本次运行累计，重连不清零，程序重启清零）
+        self.bytes_sent = 0
+        self.bytes_recv = 0
+        self.frames_sent = 0
+        self.frames_recv = 0
+        self.requests = 0
+        self.responses = 0
+        self.exceptions = 0
+        self.timeouts = 0
+        self.disconnects = 0
+        self.connected_at = None      # 最近一次连接建立时间
+        self.last_sent_at = None
+        self.last_recv_at = None
+        self.last_disconnect_at = None
         self.manual_off = False  # 用户手动断开：不自动重连，等点「连接」
         self.master_ids = set()
         self._reconnecting = False
@@ -260,6 +292,8 @@ class _LongConn:
             pending["error"] = reason or "连接已断开"
             pending["event"].set()
         if sock is not None:
+            self.disconnects += 1
+            self.last_disconnect_at = time.time()
             self._shutdown_sock(sock)
             log("conn", "主站长连接下线 %s:%d（%s，共 %d 个主站设备共用）%s"
                 % (self.conn["host"], self.conn["port"],
@@ -328,6 +362,7 @@ class _LongConn:
             self.generation += 1
             gen = self.generation
         self.state = "connected"
+        self.connected_at = time.time()
         self.failures = 0
         self.next_retry = 0.0
         self.last_error = ""
@@ -373,6 +408,8 @@ class _LongConn:
         if pending is not None:
             pending["error"] = reason
             pending["event"].set()
+        self.disconnects += 1
+        self.last_disconnect_at = time.time()
         self._shutdown_sock(sock)
         if self.closed or self.manual_off:
             self.state = "disconnected"
@@ -459,6 +496,9 @@ class _LongConn:
         return frames
 
     def _dispatch_frame(self, frame, pdu, tid, unit, fc):
+        self.frames_recv += 1
+        if fc & 0x80:
+            self.exceptions += 1
         with self.io_lock:
             pending = self.pending
             matched = False
@@ -509,6 +549,8 @@ class _LongConn:
             if not chunk:
                 self._reader_disconnected(sock, gen, "对方关闭了连接")
                 return
+            self.bytes_recv += len(chunk)
+            self.last_recv_at = time.time()
             with self.io_lock:
                 if self.sock is not sock or gen != self.generation:
                     return
@@ -523,12 +565,27 @@ class _LongConn:
                 self._dispatch_frame(frame, pdu, tid, unit, fc)
 
     def status(self):
+        now = time.time()
+        online = self.state == "connected" and self.sock is not None
         return {"state": self.state, "host": self.conn["host"],
                 "port": self.conn["port"],
                 "protocol": self.conn["protocol"],
                 "connectCount": self.connect_count, "dropped": self.dropped,
                 "manualOff": self.manual_off,
-                "lastError": self.last_error}
+                "lastError": self.last_error,
+                # 运行数据（本次运行累计，重连不清零，重启清零）
+                "online": online,
+                "connectedAt": self.connected_at,
+                "onlineSec": int(now - self.connected_at)
+                             if online and self.connected_at else 0,
+                "bytesSent": self.bytes_sent, "bytesRecv": self.bytes_recv,
+                "framesSent": self.frames_sent, "framesRecv": self.frames_recv,
+                "requests": self.requests, "responses": self.responses,
+                "exceptions": self.exceptions, "timeouts": self.timeouts,
+                "disconnects": self.disconnects,
+                "lastSentAt": self.last_sent_at,
+                "lastRecvAt": self.last_recv_at,
+                "lastDisconnectAt": self.last_disconnect_at}
 
 
 _pool = {}
@@ -655,6 +712,10 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False, detail=""):
                 with entry.io_lock:
                     entry.pending = pending
             entry.sock.sendall(frame)
+            entry.bytes_sent += len(frame)
+            entry.frames_sent += 1
+            entry.requests += 1
+            entry.last_sent_at = time.time()
             if not poll:
                 log(["write", "frame"] if is_write else ["frame"],
                     "%s 发送 %s %s:%d Unit %d %s%s"
@@ -677,6 +738,7 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False, detail=""):
             if pending["error"]:
                 raise ConnectionError(pending["error"])
             resp_frame, resp_pdu = pending["frame"], pending["pdu"]
+            entry.responses += 1
             text, is_error, values = parse_response(fc, addr, resp_pdu)
             if not is_error:
                 now = time.time()
@@ -684,6 +746,8 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False, detail=""):
                     qty = struct.unpack(">H", pdu[3:5])[0] if len(pdu) >= 5 else len(values)
                     for i in range(min(qty, len(values))):
                         _mark_point_time(conn.get("id"), FC_AREA[fc], addr + i, "read", now, unit)
+                        _mark_point_value(conn.get("id"), FC_AREA[fc], addr + i,
+                                          values[i], unit)
                 elif is_write:
                     for area, taddr, _v in write_targets(pdu):
                         _mark_point_time(conn.get("id"), area, taddr, "modified", now, unit)
@@ -698,6 +762,7 @@ def master_transact(raw_conn, fc, addr, pdu, label, poll=False, detail=""):
                 hexs(resp_frame), **scope)
             return result
         except (socket.timeout, TimeoutError):
+            entry.timeouts += 1
             result["text"] = ("超时：%ss 内没收到匹配响应（不匹配的广播数据已丢弃；"
                               "检查 IP/端口/Unit ID/协议，标准 TCP 和 TCP 转 RTU 不能混用）"
                               % conn["timeoutSec"])
@@ -757,7 +822,8 @@ def master_scan(raw_conn, area, start, count, poll=False):
     return result
 
 
-def master_read_points(raw_conn, area, addresses=None, poll=False, points=None):
+def master_read_points(raw_conn, area, addresses=None, poll=False, points=None,
+                       interval_ms=0):
     """一次读多个点位（同间隔轮询合并用），按 Unit 分组发请求。
 
     points: [{"unitId": 1, "address": 10}, ...]（新写法，点位带站号）；
@@ -766,6 +832,8 @@ def master_read_points(raw_conn, area, addresses=None, poll=False, points=None):
     且整段不超过协议上限（寄存器 125、位 2000）时合并成一次批量读，
     中间地址一并读回但只取需要的点位；间隔太大自动分段。
     返回 values 键为 "unit:address"，同时保留旧的 "address" 键兼容。
+    interval_ms 是命令间隔：一条命令发完、收到响应（或超时）后，
+    等待该时间再发下一条命令（分段/多 Unit 之间），不是固定周期。
     """
     if area not in AREAS:
         raise ValueError("区域不对")
@@ -793,6 +861,7 @@ def master_read_points(raw_conn, area, addresses=None, poll=False, points=None):
     values = {}
     requests, responses, texts, errors = [], [], [], []
     segments_out = []
+    jobs = []  # [(unit, start, pts)] 全部命令先排好，命令之间按间隔等待
     for unit in sorted(by_unit):
         addrs = sorted(by_unit[unit])
         segments = []
@@ -803,8 +872,14 @@ def master_read_points(raw_conn, area, addresses=None, poll=False, points=None):
                     pts.append(a)
                     continue
             segments.append((a, [a]))
+        jobs.extend((unit, start, pts) for start, pts in segments)
+    wait_sec = max(0, min(3600000, int(interval_ms or 0))) / 1000.0
+    for job_idx, (unit, start, pts) in enumerate(jobs):
+        if job_idx and wait_sec:
+            # 命令间隔：上一条命令已收到响应/超时，等待后再发下一条
+            time.sleep(wait_sec)
         conn = dict(base_conn, unitId=unit)
-        for start, pts in segments:
+        if True:
             count = pts[-1] - start + 1
             pdu = struct.pack(">BHH", fc, start, count)
             detail = ("一次请求读 %d 个%s点位（Unit %d，地址 %s）"
@@ -878,3 +953,144 @@ def master_connection(raw_conn, action):
             return {"ok": True, "connState": entry.state,
                     "text": "已连接 %s:%d，长连接保持。" % (conn["host"], conn["port"])}
     raise ValueError("action 只能是 connect 或 disconnect")
+
+
+# ------------------------------------------------------------- 自动连接轮询
+# 主站设备开了 autoConnect（是否自动连接）：程序启动（或保存开启）后
+# 后端自动连接该设备并开始轮询，不用打开网页点「开始轮询」。
+# 轮询间隔语义与网页一致：点位间隔 >0 用点位的，否则用设备间隔；
+# 都为 0 只轮询一次（启动后读一遍就停，连接保持）。
+# 间隔是命令间隔：一条命令发完、收到响应（或超时）后等待该时间
+# 再发下一条，不是固定周期起点。连接失败记日志、不阻塞启动，
+# 后续轮询按长连接退避自动重连。
+
+_auto_pollers = {}  # master_id -> {fingerprint, stop, thread, state, lastError}
+_auto_poll_lock = threading.Lock()
+
+
+def _auto_fingerprint(master):
+    watch = tuple(sorted(
+        (w.get("id", ""), w.get("area"), w.get("unitId", 1),
+         w.get("address"), w.get("pollIntervalMs", 0))
+        for w in master.get("watch", [])))
+    return (master.get("host"), master.get("port"), master.get("protocol"),
+            master.get("timeoutSec"), master.get("pollIntervalMs", 0), watch)
+
+
+def _effective_interval(master, w):
+    if w and w.get("pollIntervalMs"):
+        return int(w["pollIntervalMs"])
+    return int(master.get("pollIntervalMs") or 0)
+
+
+def _poll_groups(master):
+    groups, once = {}, []
+    for w in master.get("watch", []):
+        interval = _effective_interval(master, w)
+        if not interval:
+            once.append(w)
+        else:
+            groups.setdefault(interval, []).append(w)
+    return groups, once
+
+
+def _read_group(master, points, interval_ms):
+    """一组点位按区分开顺序读（命令之间等 interval_ms）。返回是否有错。"""
+    by_area = {}
+    for w in points:
+        by_area.setdefault(w["area"], []).append(w)
+    had_error = False
+    areas = sorted(by_area, key=lambda a: AREAS.index(a))
+    for idx, area in enumerate(areas):
+        if idx and interval_ms:
+            time.sleep(interval_ms / 1000.0)
+        result = master_read_points(
+            master, area, poll=True, interval_ms=interval_ms,
+            points=[{"unitId": w.get("unitId", 1), "address": w["address"]}
+                    for w in by_area[area]])
+        if result.get("error"):
+            had_error = True
+    return had_error
+
+
+def _auto_poll_loop(master, entry):
+    stop = entry["stop"]
+    name = master.get("name", "主站")
+    groups, once = _poll_groups(master)
+    log("conn", "主站「%s」已开启自动连接：启动自动连接 %s:%d 并开始轮询"
+        "（共 %d 个点位%s）"
+        % (name, master.get("host"), master.get("port"),
+           len(master.get("watch", [])),
+           "，间隔为 0 的 %d 个只轮询一次" % len(once) if once else ""),
+        master_id=master.get("id"), port=master.get("port"))
+    # 先连接（失败记日志不阻塞，后续轮询会按退避重连）
+    test = master_test(master)
+    if test.get("error"):
+        entry["state"] = "reconnecting"
+        entry["lastError"] = test.get("text", "")
+        log("error", "主站「%s」自动连接失败：%s（不阻塞启动，轮询会继续重试）"
+            % (name, test.get("text", "")),
+            master_id=master.get("id"), port=master.get("port"))
+    else:
+        entry["state"] = "polling"
+    if once and not stop.is_set():
+        _read_group(master, once, 0)
+        log("system", "主站「%s」自动轮询：间隔为 0 的 %d 个点位已只轮询一次"
+            % (name, len(once)), master_id=master.get("id"),
+            port=master.get("port"))
+    if not groups:
+        entry["state"] = "once-done"
+        return
+    due = {interval: 0.0 for interval in groups}  # 立即先读一遍
+    while not stop.is_set():
+        now = time.monotonic()
+        next_due = None
+        for interval in sorted(groups):
+            if stop.is_set():
+                break
+            if now >= due[interval]:
+                had_error = _read_group(master, groups[interval], interval)
+                entry["state"] = "reconnecting" if had_error else "polling"
+                # 命令间隔：这组命令全部发完/收到响应后，等 interval 再发
+                due[interval] = time.monotonic() + interval / 1000.0
+            if next_due is None or due[interval] < next_due:
+                next_due = due[interval]
+        wait = 0.2 if next_due is None else max(
+            0.05, min(0.5, next_due - time.monotonic()))
+        stop.wait(wait)
+    entry["state"] = "stopped"
+
+
+def sync_auto_poll(masters):
+    """配置保存/启动后调用：按 autoConnect 启停各主站的自动轮询线程。
+    配置没变的设备不重启线程（避免每次保存都重读一遍只轮询一次的点位）。"""
+    wanted = {}
+    for m in masters or []:
+        if m.get("autoConnect") and m.get("id"):
+            wanted[m["id"]] = m
+    with _auto_poll_lock:
+        for mid in list(_auto_pollers):
+            entry = _auto_pollers[mid]
+            master = wanted.get(mid)
+            if master is None or _auto_fingerprint(master) != entry["fingerprint"]:
+                entry["stop"].set()
+                del _auto_pollers[mid]
+        for mid, master in wanted.items():
+            if mid in _auto_pollers:
+                continue
+            entry = {"fingerprint": _auto_fingerprint(master),
+                     "stop": threading.Event(), "state": "starting",
+                     "lastError": ""}
+            _auto_pollers[mid] = entry
+            thread = threading.Thread(
+                target=_auto_poll_loop, args=(dict(master), entry),
+                daemon=True, name="master-auto-poll-%s" % mid)
+            entry["thread"] = thread
+            thread.start()
+
+
+def auto_poll_status():
+    with _auto_poll_lock:
+        return {mid: {"state": e.get("state", ""),
+                      "lastError": e.get("lastError", "")}
+                for mid, e in _auto_pollers.items()}

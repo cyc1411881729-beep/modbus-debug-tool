@@ -54,6 +54,7 @@ def default_master():
     # defaultUnitId 只是新增点位/手动发送时的默认站号。
     return {"id": "master-1", "name": "本机从站", "host": "127.0.0.1", "port": 502,
             "defaultUnitId": 1, "protocol": "tcp", "timeoutSec": 3, "pollIntervalMs": 0,
+            "autoConnect": False,
             "scan": default_scan(),
             "watch": [{"id": "watch-1", "area": "holding", "unitId": 1, "address": 10,
                        "name": "产量计数器", "pollIntervalMs": 0},
@@ -113,6 +114,8 @@ def sanitize_master(m, seen_ids):
         # 开始轮询间隔 ms：默认 0。点位没设间隔时按它；两者都为 0
         # 该点位只轮询一次（读一遍就停），不再是旧版的「不轮询」。
         "pollIntervalMs": _poll_ms(m.get("pollIntervalMs")),
+        # 是否自动连接：开启时程序启动就连接该设备并开始轮询（默认关）
+        "autoConnect": m.get("autoConnect") is True,
         "scan": scan,
         "watch": watch,
     }
@@ -153,6 +156,9 @@ def sanitize_config(raw):
             # RTU 是否校验 CRC（默认校验；关掉后 CRC 不对的帧也应答，
             # 应答帧 CRC 仍正常计算）。TCP 模式不受影响。
             "rtuCrcCheck": s.get("rtuCrcCheck") is not False,
+            # 是否自动启动监听：默认开（保持原有行为，启动即监听）；
+            # 关掉的从站不监听端口，直到改回开启并保存。
+            "autoStart": s.get("autoStart") is not False,
             "coilCount": int(round(_num(s.get("coilCount"), 0, 0, 65536))),
             "discreteCount": int(round(_num(s.get("discreteCount"), 0, 0, 65536))),
             "holdingCount": int(round(_num(s.get("holdingCount"), 0, 0, 65536))),
@@ -195,6 +201,9 @@ def sanitize_config(raw):
             "name": _safe_name(p.get("name"), ""),
             "value": (1 if value else 0) if bit else int(round(value)),
             "writable": (p.get("writable") is not False) if MASTER_WRITABLE[area] else False,
+            # 小数点/工程单位（寄存器区）：显示值 = 原始值 / 10^decimals
+            "decimals": 0 if bit else int(round(_num(p.get("decimals"), 0, 0, 6))),
+            "unit": "" if bit else _safe_name(p.get("unit"), "")[:16],
             "behavior": {
                 "kind": kind,
                 "intervalSec": _num(b.get("intervalSec"), 5, 0.2, 86400),

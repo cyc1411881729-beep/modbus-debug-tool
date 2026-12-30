@@ -6,6 +6,7 @@ device:
   port: 1502
   protocol: tcp        # tcp=标准 Modbus TCP，rtu=TCP 转 RTU，both=同时支持两种
   rtu_crc_check: true  # RTU 是否校验 CRC，false 时 CRC 不对也应答
+  auto_start: true     # 是否自动启动监听，false 时不监听端口
   counts: {coil: 0, discrete: 0, holding: 0, input: 0}  # 只是地址范围，默认点位为空
   points:              # 只有写了的点位才有，counts 会自动扩到够用
     - {area: coil, address: 0, name: 电机启动, value: 1, writable: true, behavior: static}

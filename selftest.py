@@ -13,6 +13,9 @@
 - 日志分类齐全（连接/报文/写入/异常/系统/配置都有 types 字段）
 - 扫描点位落盘：扫描新增点位进配置文件、重复扫描不重复/不覆盖已设
   属性、导出含扫描点位、重启后仍在（刷新不重置）
+- 从站本区点位导入/导出替换、点位模板（默认模板+自加模板）套用
+- 轮询间隔=命令间隔（一条命令后等待再发下一条）、自动连接启动轮询
+- 运行数据统计（在线/上线时间/收发字节帧数/最近收发）
 - 广播帧不匹配丢弃不断开、重启保留
 绝不读写项目根目录现有的 modbus_config.yaml（运行前后校验哈希），
 不连接任何真实网关（广播帧用本地模拟 TCP 服务端）。
@@ -238,7 +241,8 @@ def main():
         app_js = client.get("/static/app.js")
         check("前端文案：0=只轮询一次（无「不轮询」误导）",
               "只轮询一次" in app_js and "不轮询的点位" not in app_js
-              and "轮询间隔 ms（默认 0=只轮询一次）" in app_js)
+              and "每条命令后等待" in app_js and "运行数据" in app_js
+              and "是否自动连接" in app_js and "点位模板" in app_js)
 
         # 全部设备层：导出只含配置点位（主站 3 + 从站 1），不按范围生成
         exported_all = client.get("/api/config.yaml")
@@ -466,6 +470,132 @@ def main():
         check("导出含扫描点位（本区 YAML 有地址 8/9）",
               "address: 8" in holding_yaml and "address: 9" in holding_yaml)
 
+        # 从站本区点位导出/导入替换（与主站对称）
+        slave_holding_yaml = client.get(
+            "/api/slaves/%s/points.yaml?area=holding" % slave_id)
+        check("从站本区导出：只含本区已定义点位",
+              "自检从站点位" in slave_holding_yaml
+              and slave_holding_yaml.count("- {area: holding") == 1,
+              slave_holding_yaml[:80].replace("\n", " "))
+        resp = client.post_json(
+            "/api/slaves/%s/points-yaml" % slave_id,
+            {"area": "coil",
+             "yaml": "area: coil\npoints:\n"
+                     "  - {address: 0, name: 临时线圈, value: 1, writable: true, behavior: static}\n"
+                     "  - {address: 1, name: 临时线圈二, value: 0, behavior: {kind: toggle, interval_sec: 2, step: 1, min: 0, max: 1}}\n"})
+        resp2 = client.post_json(
+            "/api/slaves/%s/points-yaml" % slave_id,
+            {"area": "coil",
+             "yaml": "area: coil\npoints:\n"
+                     "  - {address: 0, name: 线圈甲, value: 1, writable: false, behavior: static}\n"})
+        state = client.get_json("/api/state")
+        slave_points = [pt for pt in state["config"]["points"]
+                        if pt["slaveId"] == slave_id]
+        check("从站本区导入替换：旧点位删除、其他区不动",
+              resp.get("imported") == 2 and resp2.get("deleted") == 1
+              and [pt["name"] for pt in slave_points if pt["area"] == "coil"] == ["线圈甲"]
+              and any(pt["name"] == "自检从站点位" for pt in slave_points),
+              "deleted=%s points=%s" % (resp2.get("deleted"),
+                                        [(pt["area"], pt["name"]) for pt in slave_points]))
+        before_points = json.dumps(state["config"]["points"], sort_keys=True)
+        try:
+            client.post_json("/api/slaves/%s/points-yaml" % slave_id,
+                             {"area": "coil",
+                              "yaml": "area: coil\npoints:\n  - {address: 0}\n  - {address: 0}\n"})
+            slave_import_failed = False
+        except urllib.error.HTTPError:
+            slave_import_failed = True
+        check("从站导入校验失败不改配置",
+              slave_import_failed and json.dumps(
+                  client.get_json("/api/state")["config"]["points"],
+                  sort_keys=True) == before_points)
+
+        # 点位模板：默认模板在列表里且为默认，套用生成四区示例点位
+        templates = client.get_json("/api/slave-templates")["templates"]
+        check("模板列表：默认从站模板存在且为默认",
+              any(t["default"] and t["file"] == "默认从站模板.yaml" for t in templates),
+              "templates=%s" % templates)
+        resp = client.post_json("/api/slaves/from-template", {
+            "slave": {"name": "模板从站", "unitId": 7, "port": slave_port,
+                      "protocol": "tcp", "rtuCrcCheck": True, "autoStart": True,
+                      "coilCount": 0, "discreteCount": 0,
+                      "holdingCount": 0, "inputCount": 0},
+            "template": "默认从站模板.yaml"})
+        state = client.get_json("/api/state")
+        tpl_points = [pt for pt in state["config"]["points"]
+                      if pt["slaveId"] == resp.get("slaveId")]
+        tpl_areas = {a: sum(1 for pt in tpl_points if pt["area"] == a)
+                     for a in ("coil", "discrete", "holding", "input")}
+        tpl_kinds = {pt["behavior"]["kind"] for pt in tpl_points}
+        check("模板套用：四区示例点位+全部模拟行为+小数位/单位",
+              resp.get("ok") is True and tpl_areas == {
+                  "coil": 3, "discrete": 2, "holding": 5, "input": 2}
+              and tpl_kinds == {"static", "toggle", "increment",
+                                "decrement", "random", "sine"}
+              and any(pt.get("decimals") == 1 and pt.get("unit") == "℃"
+                      for pt in tpl_points),
+              "areas=%s kinds=%s" % (tpl_areas, sorted(tpl_kinds)))
+        # 自加模板：往 templates/ 放一个文件，刷新列表能选到并套用
+        custom_tpl = ROOT / "templates" / "自检模板.yaml"
+        try:
+            custom_tpl.write_text(
+                "points:\n  - {area: holding, address: 5, name: 自加模板点位, "
+                "value: 66, writable: true, behavior: static}\n",
+                encoding="utf-8")
+            templates = client.get_json("/api/slave-templates")["templates"]
+            resp = client.post_json("/api/slaves/from-template", {
+                "slave": {"name": "自加模板从站", "unitId": 8, "port": slave_port,
+                          "protocol": "tcp", "rtuCrcCheck": True,
+                          "autoStart": False,
+                          "coilCount": 0, "discreteCount": 0,
+                          "holdingCount": 0, "inputCount": 0},
+                "template": "自检模板.yaml"})
+            state = client.get_json("/api/state")
+            custom_points = [pt for pt in state["config"]["points"]
+                             if pt["slaveId"] == resp.get("slaveId")]
+            custom_stats = state.get("slaveStats", {}).get(resp.get("slaveId"), {})
+            check("自加模板可选可套用；autoStart 关的从站不监听",
+                  any(t["file"] == "自检模板.yaml" for t in templates)
+                  and len(custom_points) == 1
+                  and custom_points[0]["name"] == "自加模板点位"
+                  and custom_stats.get("listening") is False,
+                  "points=%s stats=%s" % (custom_points, custom_stats))
+        finally:
+            custom_tpl.unlink(missing_ok=True)
+
+        # 命令间隔：两段命令之间等待 intervalMs（地址 10 与 50 分段）
+        master = master_of(client, master_id)
+        t0 = time.monotonic()
+        r = client.post_json("/api/master/read-points",
+                             {"conn": master, "area": "holding",
+                              "points": [{"unitId": 1, "address": 10},
+                                         {"unitId": 1, "address": 50}],
+                              "poll": True, "intervalMs": 400})
+        elapsed = time.monotonic() - t0
+        check("命令间隔等待：两条命令间隔>=设定值（400ms）",
+              elapsed >= 0.38 and len(r.get("segments", [])) == 2,
+              "elapsed=%.2fs segments=%s" % (elapsed, r.get("segments")))
+
+        # 运行数据：主站在线/上线时间/收发量，从站收发量
+        state = client.get_json("/api/state")
+        mstats = state.get("masterConns", {}).get(master_id, {})
+        sstats = state.get("slaveStats", {}).get(slave_id, {})
+        check("运行数据（主站）：在线、上线时间、收发字节/帧>0、最近收发",
+              mstats.get("online") is True and mstats.get("connectedAt")
+              and mstats.get("bytesSent", 0) > 0
+              and mstats.get("bytesRecv", 0) > 0
+              and mstats.get("framesSent", 0) > 0
+              and mstats.get("lastRecvAt") and mstats.get("lastSentAt"),
+              "master=%s" % {k: mstats.get(k) for k in (
+                  "online", "bytesSent", "bytesRecv", "framesSent", "framesRecv")})
+        check("运行数据（从站）：在线、收发字节/帧>0、最近收到",
+              sstats.get("online") is True
+              and sstats.get("bytesRecv", 0) > 0
+              and sstats.get("bytesSent", 0) > 0
+              and sstats.get("lastRecvAt"),
+              "slave=%s" % {k: sstats.get(k) for k in (
+                  "online", "bytesSent", "bytesRecv", "connections")})
+
         # 广播帧丢弃不断开
         ready = threading.Event()
         gw = threading.Thread(target=fake_gateway, args=(gateway_port, ready), daemon=True)
@@ -506,6 +636,29 @@ def main():
               <= {(w["unitId"], w["area"], w["address"]) for w in watch}
               and master_of(client, master_id)["scan"]["holding"]
               == {"start": 8, "count": 3})
+        # 自动连接：开启后不用点开始轮询，后端自动连接并轮询一次（间隔 0）
+        state = client.get_json("/api/state")
+        cfg = state["config"]
+        cfg["masters"][0]["autoConnect"] = True
+        cfg["masters"][0]["pollIntervalMs"] = 0
+        client.post_json("/api/config", {"config": cfg, "quiet": True})
+        auto_ok = False
+        for _ in range(25):
+            time.sleep(0.2)
+            state = client.get_json("/api/state")
+            mstats = state.get("masterConns", {}).get(master_id, {})
+            mvalues = state.get("masterValues", {})
+            if mstats.get("online") and any(
+                    k.endswith(":holding:1:10") and v.get("value") == 123
+                    for k, v in mvalues.items()):
+                auto_ok = True
+                break
+        check("自动连接：开启后自动连接并轮询读到值（无需网页操作）",
+              auto_ok and master_of(client, master_id).get("autoConnect") is True,
+              "online=%s values=%s" % (mstats.get("online"), mvalues))
+        exported = client.get("/api/devices/master/%s.yaml" % master_id)
+        check("自动连接字段进 YAML 导出（auto_connect: true）",
+              "auto_connect: true" in exported)
     except Exception as e:
         check("自检执行", False, "%s: %s" % (type(e).__name__, e))
     finally:

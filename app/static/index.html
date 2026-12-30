@@ -27,6 +27,8 @@
         <h2 id="pointsTitle">点位</h2>
         <span style="margin-left:auto" class="flexwrap">
           <input id="search" class="search" aria-label="搜索点位名称或地址" placeholder="搜名称/地址">
+          <button type="button" class="btn" data-action="export-slave-points" title="只导出当前从站、当前选中区配置里有的点位">导出本区点位 YAML</button>
+          <button type="button" class="btn" data-action="import-slave-points" title="把点位 YAML 导入当前从站，本区点位以导入文件为准替换，其他区不动">导入点位 YAML</button>
           <button type="button" id="btnAddPoint" class="btn-primary">＋ 新增点位</button>
         </span>
       </div>
