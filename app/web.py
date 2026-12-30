@@ -146,6 +146,9 @@ def create_app(manager):
         start: int = 0
         count: int = 10
         poll: bool = False
+        # 带 masterId 的手动扫描：读到的地址保存为该主站的点位写进
+        # 配置文件（刷新/重启不丢）；不带则只是临时读一段看值。
+        masterId: Optional[str] = None
 
     class MasterReadPointsRequest(BaseModel):
         conn: dict[str, Any]
@@ -563,9 +566,61 @@ def create_app(manager):
     def api_master_test(req: MasterTestRequest):
         return master_test(req.conn)
 
-    @app.post("/api/master/scan", summary="主站调试：扫描一个区域")
+    @app.post("/api/master/scan",
+              summary="主站调试：扫描一个区域（带 masterId 时扫描点位保存进配置文件）")
     def api_master_scan(req: MasterScanRequest):
-        return master_scan(req.conn, req.area, req.start, req.count, poll=req.poll)
+        result = master_scan(req.conn, req.area, req.start, req.count, poll=req.poll)
+        result["addedPoints"] = 0
+        result["existingPoints"] = 0
+        if not req.masterId or req.poll:
+            return result
+        # 手动扫描落盘：扫描范围（起始/数量/Unit）保存，读到的每个地址
+        # 成为配置里的点位（watch），刷新页面/重启程序都还在，导出也含。
+        # 已有的同 Unit+同区+同地址点位不重复添加、不覆盖用户已设置的
+        # 名称/小数点/单位/轮询间隔。扫描失败只保存范围，不生成点位。
+        try:
+            unit_id = int(round(float(req.conn.get("unitId", 1))))
+        except (TypeError, ValueError):
+            unit_id = 1
+        unit_id = max(0, min(247, unit_id))
+        with manager.lock:
+            current = json.loads(json.dumps(manager.config))
+            master = next((m for m in current["masters"]
+                           if m["id"] == req.masterId), None)
+            if master is None:
+                return result
+            master["scan"][req.area] = {"start": req.start, "count": req.count}
+            master["defaultUnitId"] = unit_id
+            added = existing = 0
+            if not result.get("error"):
+                have = {(w.get("unitId", 1), w["area"], w["address"])
+                        for w in master["watch"]}
+                for i in range(len(result.get("values") or [])):
+                    address = req.start + i
+                    if (unit_id, req.area, address) in have:
+                        existing += 1
+                        continue
+                    master["watch"].append({
+                        "id": "watch-" + "".join(
+                            random.choice("abcdefghijklmnopqrstuvwxyz0123456789")
+                            for _ in range(8)),
+                        "area": req.area, "unitId": unit_id,
+                        "address": address, "name": "",
+                        "pollIntervalMs": 0, "decimals": 0, "unit": ""})
+                    have.add((unit_id, req.area, address))
+                    added += 1
+            cfg, warnings = manager.apply_config(current, quiet=True)
+            result["addedPoints"] = added
+            result["existingPoints"] = existing
+            result["config"] = cfg
+            result["warnings"] = warnings
+            if added or existing:
+                log("config", "扫描%s Unit %d 地址 %d 起 %d 点：新增点位 %d 个"
+                    "已保存到配置文件（刷新不丢），已有 %d 个保留原设置"
+                    % (AREA_LABEL[req.area], unit_id, req.start, req.count,
+                       added, existing),
+                    master_id=master["id"], port=master["port"])
+        return result
 
     @app.post("/api/master/read-points",
               summary="主站调试：一次读多个点位（同间隔同 Unit 合并，points 带站号）")

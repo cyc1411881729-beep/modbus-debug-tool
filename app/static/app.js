@@ -647,7 +647,8 @@ function renderMaster() {
       ? '<span class="meta" style="font-size:12px;padding-bottom:8px">' + esc(res.atText || "") +
         " Unit " + res.unitId + " 读到 " + res.values.length + " 点</span>"
       : "") +
-    '</div><p class="desc">扫描只是临时读一段地址看值，不生成点位。点位默认空：点右上角「＋ 新增点位」添加' +
+    '</div><p class="desc">扫描读到的地址会保存为点位写进配置文件，刷新页面/重启程序都还在，导出也包含；' +
+    "已有的点位不重复添加、保留原名称/小数/单位/间隔设置。点位默认空：也可点右上角「＋ 新增点位」添加" +
     "（地址可填 1!10001 这种 Unit!参考地址），只有配置里有的点位才显示、轮询和导出。" +
     "轮询间隔 0 = 只轮询一次：点「开始轮询」时全部点位读一遍就停；点位自己设了间隔按自己的持续轮询，" +
     "没设的按开始轮询间隔。读取时间在状态后面，卡片下方是轮询状态和修改时间。</p>";
@@ -659,7 +660,7 @@ function renderMaster() {
   if (S.masterPage >= mPages) S.masterPage = mPages - 1;
   if (S.masterPage < 0) S.masterPage = 0;
   if (!cards.length) {
-    html += '<p class="empty">这个区还没有点位。点右上角「＋ 新增点位」添加，如 1!' + refAddr(area, 0) + "。</p>";
+    html += '<p class="empty">这个区还没有点位。点上方「扫描」读一段地址自动保存为点位，或点右上角「＋ 新增点位」添加，如 1!' + refAddr(area, 0) + "。</p>";
   } else {
     html += '<div class="point-grid">';
     cards.slice(S.masterPage * mPageSize, S.masterPage * mPageSize + mPageSize)
@@ -718,12 +719,23 @@ function scanArea(area, fromPoll) {
   pollInFlight[key] = true;
   var range = master.scan[area];
   return api("/api/master/scan", {conn: connWithUnit(master, unitId), area: area,
-      start: range.start, count: range.count, poll: !!fromPoll})
+      start: range.start, count: range.count, poll: !!fromPoll,
+      masterId: fromPoll ? null : master.id})
     .then(function (data) {
+      // 手动扫描后端已把点位保存进配置文件：同步新配置，卡片立即出现，
+      // 刷新页面/重启程序都还在（以前只是临时展示，刷新就重置）。
+      if (data.config) applyServerConfig(data.config, data.warnings);
       S.scanResults[area] = {
         unitId: unitId, start: range.start, values: data.values || [],
         error: data.error ? data.text : "", atText: nowText()
       };
+      if (!fromPoll && !data.error && (data.addedPoints || data.existingPoints)) {
+        setNotice("扫描完成：" + AREA[area].label + " Unit " + unitId + " 读到 " +
+          (data.values || []).length + " 点，新增点位 " + (data.addedPoints || 0) +
+          " 个已保存到配置文件（刷新不丢）" +
+          (data.existingPoints
+            ? "，已有 " + data.existingPoints + " 个保留原名称/小数/单位/间隔设置" : "") + "。");
+      }
       if (!data.error) {
         (data.values || []).forEach(function (v, i) {
           markMasterPointTime(master, area, unitId, range.start + i, "read");
@@ -996,14 +1008,19 @@ function renderLogs() {
   }
   $("logFilterLabel").textContent = "类型过滤（" + scopeLabel + "，共 " + list.length + " 条）";
   var filterSel = $("logFilter");
-  if (filterSel) {
+  // 下拉正被操作（聚焦/展开）时绝不碰它的选项和值：每条新日志都会
+  // SSE 推过来触发 renderLogs，改选项文字会把浏览器原生下拉立刻冲关，
+  // 表现为「日志选择不了分类」（网关广播时日志不断，更选不了）。
+  // 条数等失焦/选完后下一次渲染再刷新；文字没变也不重复赋值。
+  if (filterSel && document.activeElement !== filterSel) {
     var scoped = scopedLogs();
     Array.prototype.forEach.call(filterSel.options, function (opt) {
       var base = {all: "全部", conn: "连接", frame: "报文", write: "写入",
                   error: "异常", system: "系统", config: "配置"}[opt.value] || opt.value;
       var n = opt.value === "all" ? scoped.length
         : scoped.filter(function (e) { return (e.types || []).indexOf(opt.value) >= 0; }).length;
-      opt.textContent = base + "（" + n + "）";
+      var text = base + "（" + n + "）";
+      if (opt.textContent !== text) opt.textContent = text;
     });
     if (filterSel.value !== S.logFilter) filterSel.value = S.logFilter;
   }
@@ -1884,6 +1901,14 @@ document.addEventListener("change", function (ev) {
     if (!isFinite(v)) return;
     if (setting === "scan-unit") {
       S.scanUnit = Math.max(0, Math.min(247, Math.round(v)));
+      // 扫描 Unit 也保存（存为设备默认站号），刷新页面后恢复，
+      // 不再只存在页面内存里一刷新就重置。
+      var nextU = clone(S.cfg);
+      nextU.masters.forEach(function (m) {
+        if (m.id === master.id) m.defaultUnitId = S.scanUnit;
+      });
+      S.cfg = nextU;
+      saveQuietDebounced();
       return;
     }
     var next = clone(S.cfg);
@@ -2191,6 +2216,10 @@ $("search").addEventListener("input", function (ev) {
 });
 $("logFilter").addEventListener("change", function (ev) {
   S.logFilter = ev.target.value;
+  renderLogs();
+});
+$("logFilter").addEventListener("blur", function () {
+  // 操作期间跳过的选项条数，失焦后补刷新一次
   renderLogs();
 });
 $("btnLogDelta").addEventListener("click", function () {

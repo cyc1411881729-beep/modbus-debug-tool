@@ -11,6 +11,8 @@
 - 轮询间隔 ms、0=只轮询一次（前端文案与配置字段；实际只读一次在页面验）
 - 从站 RTU CRC 校验开关（关：CRC 不对也应答；开：丢弃不回包）
 - 日志分类齐全（连接/报文/写入/异常/系统/配置都有 types 字段）
+- 扫描点位落盘：扫描新增点位进配置文件、重复扫描不重复/不覆盖已设
+  属性、导出含扫描点位、重启后仍在（刷新不重置）
 - 广播帧不匹配丢弃不断开、重启保留
 绝不读写项目根目录现有的 modbus_config.yaml（运行前后校验哈希），
 不连接任何真实网关（广播帧用本地模拟 TCP 服务端）。
@@ -423,6 +425,47 @@ def main():
               {"conn", "frame", "write", "error", "system", "config"} <= cats,
               "已有分类=%s 共 %d 条" % (sorted(cats), len(logs)))
 
+        # 扫描点位落盘：holding Unit 1 地址 8 起 3 点（从站 counts 范围内），
+        # 其中 10 已有（保持点位甲改名，decimals=1、unit=个），应新增 2、已有 1
+        master = master_of(client, master_id)
+        scan_conn = dict(master, unitId=1)
+        r = client.post_json("/api/master/scan",
+                             {"conn": scan_conn, "area": "holding", "start": 8,
+                              "count": 3, "masterId": master_id})
+        watch = watch_of(client, master_id)
+        scan_keys = {(w["unitId"], w["area"], w["address"]) for w in watch}
+        kept = next((w for w in watch if w["unitId"] == 1
+                     and w["area"] == "holding" and w["address"] == 10), {})
+        check("扫描落盘：新增 2 点进配置、已有 1 点保留名称/小数/单位",
+              not r.get("error") and r.get("addedPoints") == 2
+              and r.get("existingPoints") == 1
+              and {(1, "holding", a) for a in (8, 9, 10)} <= scan_keys
+              and kept.get("name") == "保持点位甲改名"
+              and kept.get("decimals") == 1 and kept.get("unit") == "个",
+              "added=%s existing=%s values=%s" % (
+                  r.get("addedPoints"), r.get("existingPoints"), r.get("values")))
+        check("扫描落盘：配置文件已写入扫描点位与扫描范围",
+              "address: 8" in config_path.read_text(encoding="utf-8")
+              and master_of(client, master_id)["scan"]["holding"]
+              == {"start": 8, "count": 3})
+        r = client.post_json("/api/master/scan",
+                             {"conn": scan_conn, "area": "holding", "start": 8,
+                              "count": 3, "masterId": master_id})
+        check("重复扫描不重复添加、不覆盖已设属性",
+              r.get("addedPoints") == 0 and r.get("existingPoints") == 3
+              and len([w for w in watch_of(client, master_id)
+                       if w["area"] == "holding" and w["unitId"] == 1
+                       and 8 <= w["address"] <= 10]) == 3
+              and next(w for w in watch_of(client, master_id)
+                       if w["address"] == 10 and w["unitId"] == 1)["name"]
+              == "保持点位甲改名",
+              "added=%s existing=%s" % (r.get("addedPoints"),
+                                         r.get("existingPoints")))
+        holding_yaml = client.get("/api/masters/%s/points.yaml?area=holding"
+                                  % master_id)
+        check("导出含扫描点位（本区 YAML 有地址 8/9）",
+              "address: 8" in holding_yaml and "address: 9" in holding_yaml)
+
         # 广播帧丢弃不断开
         ready = threading.Event()
         gw = threading.Thread(target=fake_gateway, args=(gateway_port, ready), daemon=True)
@@ -458,6 +501,11 @@ def main():
                           if x["name"] == "自检RTU从站"), {})
         check("重启保留：RTU CRC 校验开关仍为开",
               rtu_slave.get("rtuCrcCheck") is True)
+        check("重启保留：扫描点位与扫描范围仍在（刷新不重置）",
+              {(1, "holding", a) for a in (8, 9)}
+              <= {(w["unitId"], w["area"], w["address"]) for w in watch}
+              and master_of(client, master_id)["scan"]["holding"]
+              == {"start": 8, "count": 3})
     except Exception as e:
         check("自检执行", False, "%s: %s" % (type(e).__name__, e))
     finally:

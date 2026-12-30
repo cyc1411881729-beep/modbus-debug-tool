@@ -5,4 +5,4 @@ FastAPI 文档版本都从这里取。每次修改程序都要递增版本号（
 如 2026-12-26-master-fix1 -> ui-layout1），方便在网页上确认跑的是哪一版。
 """
 
-PROGRAM_VERSION = "2026-12-30-pollunit1"
+PROGRAM_VERSION = "2026-12-30-logscan1"
