@@ -12,6 +12,7 @@ from .config.convert import (config_to_yaml, device_to_yaml, master_area_points_
                              parse_master_points_yaml_full, parse_master_yaml,
                              parse_masters_yaml, parse_slave_points_yaml_full,
                              parse_slave_template_points, parse_slave_yaml,
+                             slave_points_yaml_count,
                              slave_area_points_to_yaml)
 from .config.templates import list_slave_templates, read_slave_template
 from .constants import AREA_LABEL, AREAS, COUNT_KEY
@@ -377,6 +378,7 @@ def create_app(manager):
             raise ValueError("area 只能是 coil / discrete / holding / input。")
         # 先整文件严格解析校验，非法直接报错、不写配置（前端保留粘贴文本）
         entries, areas = parse_slave_points_yaml_full(req.yaml, default_area=req.area)
+        file_count = slave_points_yaml_count(req.yaml)
         with manager.lock:
             current = json.loads(json.dumps(manager.config))
             slave = next((x for x in current["slaves"] if x["id"] == slave_id), None)
@@ -400,13 +402,24 @@ def create_app(manager):
                 ck = COUNT_KEY[entry["area"]]
                 if slave[ck] <= entry["address"]:
                     slave[ck] = entry["address"] + 1
+            # count 是本区生成点位数量：文件写了就按文件（覆盖点位地址
+            # 超出时自动扩）；没写 count 且 points 为空 = 清空本区
+            # （生成数量归 0）；没写 count 且有点位则保持原生成数量。
+            for area in areas:
+                ck = COUNT_KEY[area]
+                if file_count is not None and area == req.area:
+                    slave[ck] = file_count
+                elif not entries:
+                    slave[ck] = 0
+                for entry in entries:
+                    if entry["area"] == area and slave[ck] <= entry["address"]:
+                        slave[ck] = entry["address"] + 1
             current["points"] = [pt for pt in current["points"]
                                  if not (pt["slaveId"] == slave_id
                                          and pt["area"] in areas)] + new_points
             cfg, warnings = manager.apply_config(current, quiet=True)
-            area_counts = {}
-            for entry in entries:
-                area_counts[entry["area"]] = area_counts.get(entry["area"], 0) + 1
+            saved_slave = next(x for x in cfg["slaves"] if x["id"] == slave_id)
+            area_counts = {a: saved_slave[COUNT_KEY[a]] for a in areas}
             summary = "、".join("%s %d 个" % (AREA_LABEL[a], area_counts.get(a, 0))
                                  for a in AREAS if a in areas) or "0 个"
             log("config", "已导入点位到从站「%s」：%s（替换导入，删除旧点位 %d 个，"
@@ -424,9 +437,10 @@ def create_app(manager):
     @app.post("/api/slaves/from-template",
               summary="新建从站并套用点位模板（template 为空则空点位）")
     def api_slave_from_template(req: SlaveFromTemplateRequest):
-        entries = []
+        entries, template_counts = [], {}
         if req.template:
-            entries = parse_slave_template_points(read_slave_template(req.template))
+            entries, template_counts = parse_slave_template_points(
+                read_slave_template(req.template))
         with manager.lock:
             current = json.loads(json.dumps(manager.config))
             slave = dict(req.slave or {})
@@ -445,6 +459,11 @@ def create_app(manager):
                 raise ValueError("端口 %d 上已经有 Unit ID %d 的从站「%s」。"
                                  "同端口换 unit_id，或换 port。"
                                  % (slave["port"], slave["unitId"], dup["name"]))
+            # 模板 counts 决定每区生成多少个点位（与表单填的数量取大）；
+            # 存储只存 counts + points 覆盖配置，不展开 3126 个点位落盘。
+            for area in AREAS:
+                ck = COUNT_KEY[area]
+                slave[ck] = max(slave[ck], template_counts.get(area, 0))
             points = []
             for entry in entries:
                 point = dict(entry)
@@ -460,7 +479,10 @@ def create_app(manager):
             current["points"].extend(points)
             current["ui"]["slaveId"] = slave["id"]
             cfg, warnings = manager.apply_config(current, quiet=True)
-            counts, summary = point_counts(points)
+            saved_slave = next(x for x in cfg["slaves"] if x["id"] == slave["id"])
+            counts = {a: saved_slave[COUNT_KEY[a]] for a in AREAS}
+            summary = "、".join("%s %d 个" % (AREA_LABEL[a], counts[a])
+                                 for a in AREAS)
             log("config", "已添加从站「%s」Unit %d 端口 %d%s（点位：%s）"
                 % (slave["name"], slave["unitId"], slave["port"],
                    "，套用模板 templates/%s" % req.template if req.template else "",
@@ -585,7 +607,10 @@ def create_app(manager):
             current["points"] = [p for p in current["points"] if p["slaveId"] != slave["id"]] + points
             current["ui"]["slaveId"] = slave["id"]
             cfg, warnings = manager.apply_config(current, quiet=True)
-            counts, summary = point_counts(points)
+            saved_slave = next(x for x in cfg["slaves"] if x["id"] == slave["id"])
+            counts = {a: saved_slave[COUNT_KEY[a]] for a in AREAS}
+            summary = "、".join("%s %d 个" % (AREA_LABEL[a], counts[a])
+                                 for a in AREAS)
             log("config", "%s从站「%s」Unit %d 端口 %d（YAML，点位以导入为准：%s，"
                 "删除旧点位 %d 个）"
                 % ("已按 YAML 保存" if existing else "已添加", slave["name"],

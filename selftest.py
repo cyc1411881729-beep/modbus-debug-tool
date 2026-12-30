@@ -16,7 +16,8 @@
 - 日志分类齐全（连接/报文/写入/异常/系统/配置都有 types 字段）
 - 扫描点位落盘：扫描新增点位进配置文件、重复扫描不重复/不覆盖已设
   属性、导出含扫描点位、重启后仍在（刷新不重置）
-- 从站本区点位导入/导出替换、点位模板（默认模板+自加模板）套用
+- 从站本区点位导入/导出替换、点位模板 counts 生成（126/1000/1000/1000，
+  points 覆盖配置，存储不展开）+自加模板套用
 - 指令发送间隔（发送完一条指令等待再发送下一条）、自动连接启动轮询
 - 运行数据统计（在线/上线时间/收发字节帧数/最近收发）
 - 广播帧不匹配丢弃不断开、重启保留
@@ -256,7 +257,10 @@ def main():
               and "清空本区点位" in index_html
               and "⬇ 备份" in index_html and "⬆ 恢复" in index_html
               and "导出点位" in index_html and "导入点位" in index_html
-              and "轮询间隔 s 秒" not in app_js)
+              and "轮询间隔 s 秒" not in app_js
+              and "name 为空直接显示地址本身" in app_js
+              and "name 为空直接显示站号地址" in app_js
+              and "点位 \" + addr" not in app_js)
 
         # 全部设备层：导出只含配置点位（主站 3 + 从站 1），不按范围生成
         exported_all = client.get("/api/config.yaml")
@@ -551,24 +555,63 @@ def main():
               "templates=%s" % templates)
         resp = client.post_json("/api/slaves/from-template", {
             "slave": {"name": "模板从站", "unitId": 7, "port": slave_port,
-                      "protocol": "tcp", "rtuCrcCheck": True, "autoStart": True,
+                      "protocol": "tcp",  # 同端口已有 tcp 从站，避免协议切换断开主站 "rtuCrcCheck": True, "autoStart": True,
                       "coilCount": 0, "discreteCount": 0,
                       "holdingCount": 0, "inputCount": 0},
             "template": "默认从站模板.yaml"})
         state = client.get_json("/api/state")
+        tpl_slave = next(x for x in state["config"]["slaves"]
+                         if x["id"] == resp.get("slaveId"))
         tpl_points = [pt for pt in state["config"]["points"]
                       if pt["slaveId"] == resp.get("slaveId")]
-        tpl_areas = {a: sum(1 for pt in tpl_points if pt["area"] == a)
-                     for a in ("coil", "discrete", "holding", "input")}
+        tpl_counts = {"coil": tpl_slave["coilCount"],
+                      "discrete": tpl_slave["discreteCount"],
+                      "holding": tpl_slave["holdingCount"],
+                      "input": tpl_slave["inputCount"]}
         tpl_kinds = {pt["behavior"]["kind"] for pt in tpl_points}
-        check("模板套用：四区示例点位+全部模拟行为+小数位/单位",
-              resp.get("ok") is True and tpl_areas == {
-                  "coil": 3, "discrete": 2, "holding": 5, "input": 2}
+        check("模板 counts 生成：线圈126/其余各1000，points 覆盖配置（只存12条覆盖）",
+              resp.get("ok") is True and tpl_counts == {
+                  "coil": 126, "discrete": 1000, "holding": 1000, "input": 1000}
+              and resp.get("pointCounts") == tpl_counts
+              and len(tpl_points) == 12
               and tpl_kinds == {"static", "toggle", "increment",
                                 "decrement", "random", "sine"}
-              and any(pt.get("decimals") == 1 and pt.get("unit") == "℃"
-                      for pt in tpl_points),
-              "areas=%s kinds=%s" % (tpl_areas, sorted(tpl_kinds)))
+              and any(pt["area"] == "holding" and pt["address"] == 0
+                      and pt.get("decimals") == 1 and pt.get("unit") == "℃"
+                      and pt["name"] == "温度设定值" for pt in tpl_points),
+              "counts=%s overrides=%d kinds=%s" % (
+                  tpl_counts, len(tpl_points), sorted(tpl_kinds)))
+        # 导出单设备（含 counts+覆盖）导入新设备，计数不变
+        tpl_yaml = client.get("/api/devices/slave/%s.yaml" % resp.get("slaveId"))
+        check("模板从站导出含 counts 与覆盖点位（不展开3126条）",
+              "counts: {coil: 126, discrete: 1000, holding: 1000, input: 1000}"
+              in tpl_yaml and tpl_yaml.count("area: ") == 12)
+        resp2 = client.post_json("/api/device-yaml", {
+            "type": "slave",
+            "yaml": tpl_yaml.replace("name: 模板从站", "name: 模板从站副本")
+                            .replace("unit_id: 7", "unit_id: 17")})
+        state = client.get_json("/api/state")
+        copy_slave = next((x for x in state["config"]["slaves"]
+                           if x["id"] == resp2.get("slaveId")), {})
+        check("模板从站导出导入往返：四区计数不变",
+              resp2.get("ok") is True
+              and (copy_slave.get("coilCount"), copy_slave.get("discreteCount"),
+                   copy_slave.get("holdingCount"), copy_slave.get("inputCount"))
+              == (126, 1000, 1000, 1000),
+              "copy=%s" % copy_slave)
+        # 点位文件 count 往返：导出 holding（count 1000+5条覆盖）导入回本区
+        tpl_points_yaml = client.get(
+            "/api/slaves/%s/points.yaml?area=holding" % resp.get("slaveId"))
+        resp3 = client.post_json(
+            "/api/slaves/%s/points-yaml" % resp.get("slaveId"),
+            {"area": "holding", "yaml": tpl_points_yaml})
+        state = client.get_json("/api/state")
+        tpl_slave = next(x for x in state["config"]["slaves"]
+                         if x["id"] == resp.get("slaveId"))
+        check("点位文件 count 往返：holding 仍 1000",
+              "count: 1000" in tpl_points_yaml
+              and tpl_slave["holdingCount"] == 1000
+              and resp3.get("areaCounts", {}).get("holding") == 1000)
         # 自加模板：往 templates/ 放一个文件，刷新列表能选到并套用
         custom_tpl = ROOT / "templates" / "自检模板.yaml"
         try:

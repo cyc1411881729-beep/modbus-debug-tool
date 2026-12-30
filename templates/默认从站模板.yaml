@@ -1,5 +1,5 @@
 # 默认从站模板：新增从站时默认选中，按这里的点位生成新从站。
-# 设备名称 / Unit ID / 端口 / 协议以新建表单填写的为准，这里只取 points 点位。
+# 设备名称 / Unit ID / 端口 / 协议以新建表单填写的为准；counts 决定每区生成多少个点位，points 覆盖具体点位配置。
 # 自己加模板：把 .yaml 文件放进项目根 templates/ 目录，刷新页面就能在
 # 「新增从站」里选到；格式照这个文件改即可（也可以只写 points: 列表）。
 #
@@ -27,10 +27,10 @@ device:
   name: 模板从站            # 新建时以表单名称为准
   unit_id: 1                # 新建时以表单 Unit ID 为准
   port: 502                 # 新建时以表单端口为准
-  protocol: tcp             # 新建时以表单协议为准
+  protocol: both            # Modbus RTU 和 TCP 双协议（新建时以表单协议为准，表单默认双协议）
   rtu_crc_check: true       # RTU 是否校验 CRC（新建时以表单为准）
   auto_start: true          # 是否自动启动监听（新建时以表单为准）
-  counts: {coil: 0, discrete: 0, holding: 0, input: 0}  # 地址范围，会自动扩到够用
+  counts: {coil: 126, discrete: 1000, holding: 1000, input: 1000}  # 按 counts 生成点位：线圈 126 个、其余三区各 1000 个（地址从 0 起）；下面 points 覆盖同区同地址点位的配置
   points:
     # ---- 线圈 coil（主站可写，FC01 读 / FC05、FC15 写）----
     - area: coil

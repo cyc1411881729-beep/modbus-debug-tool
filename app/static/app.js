@@ -290,7 +290,7 @@ function renderSlaveCard() {
   if (portErr) html += '<p class="error-text" style="margin-top:8px">端口 ' + slave.port + " 监听失败：" + esc(portErr) + "</p>";
   html += '<div class="area-grid">';
   AREAS.forEach(function (a) {
-    var defined = S.cfg.points.filter(function (p) { return p.slaveId === slave.id && p.area === a; }).length;
+    var defined = areaCount(slave, a);  // counts 生成点位总数（points 覆盖配置）
     html += '<button type="button" class="area-btn" aria-pressed="' + (S.area === a) +
       '" data-action="select-area" data-area="' + a + '"><b>' + AREA[a].label + "</b>" +
       "<span>" + AREA[a].readFc + " · 地址范围 0~" + Math.max(0, areaCount(slave, a) - 1) + "</span>" +
@@ -402,12 +402,14 @@ function slavePointCardHtml(slave, area, addr, showArea) {
   var p = pointAt(slave.id, area, addr);
   var v = valueOf(slave.id, area, addr);
   var bit = AREA[area].bit;
-  var slaveName = p && p.name ? p.name : "点位 " + addr;
+  // name 为空直接显示地址本身（如 40001），有 name 显示「名称（40001）」
+  var slaveTitle = (p && p.name ? p.name + "（" + refAddr(area, addr) + "）"
+                                : refAddr(area, addr));
   var html = '<div class="point-card' + (p ? "" : " undef") + '">' +
     '<div class="pc-head">' + (bit ? '<span class="led' + (v ? " led-on" : "") + '"></span>' : "") +
-    '<span class="pc-title" title="' + esc(slaveName) + '">' +
-    esc((showArea ? AREA[area].label + " · " : "") + slaveName) +
-    '（' + refAddr(area, addr) + "）</span>" +
+    '<span class="pc-title" title="' + esc(slaveTitle) + '">' +
+    esc((showArea ? AREA[area].label + " · " : "") + slaveTitle) +
+    "</span>" +
     '<button type="button" class="pc-edit" data-action="edit-point" data-area="' + area + '" data-addr="' + addr +
     '" aria-label="编辑' + AREA[area].label + " " + addr + '">' +
     (p ? "编辑" : "定义") + "</button></div>";
@@ -481,25 +483,28 @@ function renderPoints() {
   var count = areaCount(slave, area);
   $("pointsTitle").innerHTML = AREA[area].label +
     ' <span class="mono meta" style="font-size:14px;font-weight:400">地址范围 0~' + Math.max(0, count - 1) +
-    "（" + refAddr(area, 0) + " 起）· 只显示配置里定义的点位</span>";
+    "（" + refAddr(area, 0) + " 起）· 共 " + count + " 个点位（按数量生成，配置覆盖的显示其设置）</span>";
   $("pointsHint").textContent = (AREA[area].bit
     ? "点卡片按钮切换 ON/OFF（本地模拟改值）；带「只读」的点位，主站用 FC05/15 写会被拒绝。"
     : "数值会按行为自动变化；卡片里可直接改值。带「只读」的寄存器，主站用 FC06/16 写会被拒绝。") +
     "读取时间显示在状态后面（最后被主站读到），卡片下方是修改时间（值变化/被写入）。";
   var q = S.search.trim();
   var html = "";
-  // 默认点位为空：只显示配置里实际定义的点位，不按 counts 范围生成卡片
-  var defined = S.cfg.points.filter(function (pt) {
-    return pt.slaveId === slave.id && pt.area === area;
-  }).sort(function (a, b) { return a.address - b.address; });
+  // counts 决定本区生成多少个点位（地址 0 起连续），points 覆盖同地址配置；
+  // 配置文件只存 counts + 覆盖点位，卡片分页展示全部地址。
   if (q) {
     var results = S.cfg.points.filter(function (pt) {
       return pt.slaveId === slave.id && (pt.name.indexOf(q) >= 0 || String(pt.address) === q);
     }).sort(function (a, b) { return a.area.localeCompare(b.area) || a.address - b.address; });
-    if (!results.length) html = '<p class="empty">没找到匹配的已定义点位。</p>';
+    var qAddr = /^\d+$/.test(q) ? Number(q) : null;
+    if (qAddr !== null && qAddr < count &&
+        !results.some(function (pt) { return pt.area === area && pt.address === qAddr; })) {
+      results.push({area: area, address: qAddr, slaveId: slave.id});
+    }
+    if (!results.length) html = '<p class="empty">没找到匹配的点位。</p>';
     else {
       html += '<div class="point-grid">';
-      results.forEach(function (pt) { html += pointCardHtml(pt, true); });
+      results.forEach(function (pt) { html += slavePointCardHtml(slave, pt.area, pt.address, true); });
       html += "</div>";
     }
     $("pointsBody").innerHTML = html;
@@ -507,17 +512,17 @@ function renderPoints() {
     return;
   }
   var pageSize = 10;
-  if (S.rangeStart >= defined.length && defined.length > 0) S.rangeStart = 0;
-  if (!defined.length) {
+  if (S.rangeStart >= count && count > 0) S.rangeStart = 0;
+  if (!count) {
     html += '<p class="empty">这个区还没有点位。点右上角「＋ 新增点位」添加，或用下面的批量添加；' +
-      "只有配置里有的点位才会显示和导出。</p>";
+      "也可以在「编辑设备」里把本区生成数量改大。</p>";
   } else {
     html += '<div class="point-grid">';
-    defined.slice(S.rangeStart, S.rangeStart + pageSize).forEach(function (pt) {
-      html += slavePointCardHtml(slave, area, pt.address, false);
-    });
+    for (var addr = S.rangeStart; addr < Math.min(count, S.rangeStart + pageSize); addr++) {
+      html += slavePointCardHtml(slave, area, addr, false);
+    }
     html += "</div>";
-    if (defined.length > pageSize) html += pagerHtml(defined.length, pageSize, "slave");
+    if (count > pageSize) html += pagerHtml(count, pageSize, "slave");
   }
   $("pointsBody").innerHTML = html;
   renderBatch();
@@ -549,14 +554,13 @@ function watchAt(master, area, unitId, addr) {
   }
   return null;
 }
-// 点位数和卡片/导出一致：只数配置里实际存在的点位，默认点位为空
+// 主站点位数 = 配置里实际存在的点位；从站点位数 = counts 生成数量
+// （地址从 0 起，points 只存覆盖配置，不展开落盘）
 function masterAreaPointCount(master, area) {
   return master.watch.filter(function (w) { return w.area === area; }).length;
 }
 function slaveAreaPointCount(slave, area) {
-  return S.cfg.points.filter(function (pt) {
-    return pt.slaveId === slave.id && pt.area === area;
-  }).length;
+  return areaCount(slave, area) || 0;
 }
 function devicePointCountsText(dtype, device) {
   return AREAS.map(function (a) {
@@ -631,7 +635,10 @@ function updatePollCountdowns() {
 function masterPointCardHtml(master, w) {
   var area = w.area, addr = w.address, unitId = w.unitId || 1;
   var local = localPointForMaster(master, area, unitId, addr);
-  var name = w.name ? w.name : (local && local.name ? local.name : "点位 " + addr);
+  var name = w.name ? w.name : (local && local.name ? local.name : "");
+  // name 为空直接显示站号地址（如 1!40001），有 name 显示「名称（1!40001）」
+  var masterTitle = name ? name + "（" + pointRef(area, unitId, addr) + "）"
+                         : pointRef(area, unitId, addr);
   var got = masterPointValue(master, w);
   var bit = AREA[area].bit;
   var fb = S.writeFeedback[writeFeedbackKey(master, area, unitId, addr)];
@@ -639,8 +646,8 @@ function masterPointCardHtml(master, w) {
   var html = '<div class="point-card master-point-card" data-master-point="' +
     area + ":" + unitId + ":" + addr + '">' +
     '<div class="pc-head">' + (bit ? '<span class="led' + (got && !got.error && got.value ? " led-on" : "") + '"></span>' : "") +
-    '<span class="pc-title" title="' + esc(name) + " · 协议地址 " + addr + '">' + esc(name) +
-    "（" + pointRef(area, unitId, addr) + "）</span>" +
+    '<span class="pc-title" title="' + esc(masterTitle) + " · 协议地址 " + addr + '">' +
+    esc(masterTitle) + "</span>" +
     '<button type="button" class="pc-edit" data-action="edit-master-point" data-area="' + area +
     '" data-unit="' + unitId + '" data-addr="' + addr +
     '" aria-label="编辑' + AREA[area].label + " " + pointRef(area, unitId, addr) + ' 的全部设置">编辑</button></div>';
@@ -1343,10 +1350,11 @@ function renderMasterPointEditor() {
     (w ? '<button type="button" class="btn-danger" style="margin-left:auto" data-action="clear-master-point">' +
       (ed.confirmClear ? "确认删除点位" : "删除点位") + "</button>" : "") +
     "</div></form>";
-  var titleName = w && w.name ? w.name : (local && local.name ? local.name : "点位 " + addr);
+  var titleName = w && w.name ? w.name : (local && local.name ? local.name : "");
   $("modalRoot").innerHTML = modalHtml(ed.isNew
     ? "新增" + AREA[area].label + "点位 · " + master.name
-    : "编辑点位 · " + titleName + "（" + pointRef(area, unitId, addr) + "）", html);
+    : "编辑点位 · " + (titleName ? titleName + "（" + pointRef(area, unitId, addr) + "）"
+                                 : pointRef(area, unitId, addr)), html);
 }
 function deviceFormDefaults(deviceType, device) {
   if (device) return clone(device);
@@ -1430,10 +1438,10 @@ function deviceFormHtml(ed) {
   } else {
     html += num("unitId", "Unit ID（站号 1~247）", f.unitId, 1, 247) +
       num("port", "监听端口", f.port, 1, 65535) +
-      num("coilCount", "线圈地址范围（数量）", f.coilCount, 0, 65536) +
-      num("discreteCount", "离散输入地址范围（数量）", f.discreteCount, 0, 65536) +
-      num("holdingCount", "保持寄存器地址范围（数量）", f.holdingCount, 0, 65536) +
-      num("inputCount", "输入寄存器地址范围（数量）", f.inputCount, 0, 65536) +
+      num("coilCount", "线圈生成点位数量", f.coilCount, 0, 65536) +
+      num("discreteCount", "离散输入生成点位数量", f.discreteCount, 0, 65536) +
+      num("holdingCount", "保持寄存器生成点位数量", f.holdingCount, 0, 65536) +
+      num("inputCount", "输入寄存器生成点位数量", f.inputCount, 0, 65536) +
       '<label style="display:flex;align-items:center;gap:8px;font-size:14px">' +
       '<input name="rtuCrcCheck" type="checkbox"' + (f.rtuCrcCheck === false ? "" : " checked") +
       ' style="width:20px;height:20px">RTU 校验 CRC（取消勾选后 CRC 不对的 RTU 帧也应答，TCP 不受影响）</label>' +
@@ -1458,7 +1466,7 @@ function deviceFormHtml(ed) {
     "</select></label></div></form>" +
     '<p class="desc">' + (isMaster
       ? "主站（连接从站设备调试）不填 Unit ID，站号在点位上（如 1!10001）。指令发送间隔默认 0ms：发送完一条指令需要等待一定时间才发送下一条，0 只轮询一次。保存后在主站调试里新增点位；默认没有点位。"
-      : "四区数量只是地址范围。新建从站默认协议为 Modbus RTU 和 TCP 双协议，并默认套用默认点位模板（四区示例点位，可改选其他模板或不使用）；模板只在新建时套用，不影响已有设备。自己加模板：把 .yaml 放进项目根 templates/ 目录，刷新页面即可选。") + "</p>";
+      : "四区数量是生成点位数量（地址从 0 起；套用模板时按模板 counts 生成，如默认模板线圈 126、其余三区各 1000，points 覆盖具体点位配置）。新建从站默认协议为 Modbus RTU 和 TCP 双协议，并默认套用默认点位模板（可改选其他模板或不使用）；模板只在新建时套用，不影响已有设备。自己加模板：把 .yaml 放进项目根 templates/ 目录，刷新页面即可选。") + "</p>";
   return html;
 }
 function renderDeviceEditor() {
@@ -1883,7 +1891,7 @@ document.addEventListener("click", function (ev) {
     downloadUrl("/api/slaves/" + encodeURIComponent(slave.id) +
       "/points.yaml?area=" + encodeURIComponent(S.area));
     setNotice("已导出点位：从站「" + slave.name + "」" + AREA[S.area].label +
-      "区共 " + slaveAreaPointCount(slave, S.area) + " 个点位（只含这个区配置里有的点位）。");
+      "区共 " + slaveAreaPointCount(slave, S.area) + " 个点位（count 生成数量 + 覆盖配置）。");
   } else if (action === "clear-slave-points" || action === "clear-master-points") {
     // 清空本区点位：点两次确认，删完落盘（刷新/重启不回来）
     var isMasterClear = action === "clear-master-points";
@@ -1917,6 +1925,9 @@ document.addEventListener("click", function (ev) {
     } else {
       nextClear.points = nextClear.points.filter(function (pt) {
         return !(pt.slaveId === slave.id && pt.area === S.area);
+      });
+      nextClear.slaves.forEach(function (x) {
+        if (x.id === slave.id) x[AREA[S.area].countKey] = 0;  // 生成数量归 0 才算清空
       });
     }
     saveConfig(nextClear, "已清空" + (isMasterClear ? "主站" : "从站") + "「" +

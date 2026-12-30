@@ -199,11 +199,13 @@ def config_to_yaml(cfg):
 
 def device_to_yaml(slave, points):
     own = [pt for pt in points if pt["slaveId"] == slave["id"]]
+    # 点位总数按 counts（生成点位），points 只存覆盖配置，不展开落盘
+    totals = "、".join("%s %d 个" % (AREA_LABEL[a], slave[COUNT_KEY[a]])
+                       for a in AREAS)
     header = ("# 单设备导出（包含点位）：%s（Unit ID %d，端口 %d），含配置里全部四个区的点位（%s）\n"
               "# 导入单设备：在「添加设备」里选从站，或在已有从站「编辑设备」里导入这个文件；\n"
               "# 导入到已有设备时点位以导入文件为准，文件里没有的点位会被删除。\n"
-              % (slave["name"], slave["unitId"], slave["port"],
-                 _area_counts_text(own)))
+              % (slave["name"], slave["unitId"], slave["port"], totals))
     return header + yaml_dump({"export_kind": "device",
                               "device": slave_to_yaml(slave, points)})
 
@@ -761,15 +763,17 @@ def slave_area_points_to_yaml(slave, points, area):
                  key=lambda p: p["address"])
     header = (
         "# 点位导出：从站设备「%s」（Unit ID %d，端口 %d），%s区（area: %s），共 %d 个点位\n"
-        "# 只含这个区配置里有的点位，不含设备参数和其他区的点位。\n"
+        "# count 是本区生成点位数量（地址从 0 起），points 只写覆盖配置的点位；\n"
+        "# 不含设备参数和其他区的点位。\n"
         "# 导入点位：在从站点位区点「导入点位」，导入到当前从站；这个区的点位\n"
         "# 以导入文件为准（先删现有本区点位再导入），其他区点位不动。\n"
         "# value 初始值；writable 主站可写（false=只读）；decimals 小数点；unit 工程单位；\n"
         "# behavior: static 固定 / toggle 翻转 / increment 自增 / decrement 自减 /\n"
         "#   random 随机 / sine 正弦，非固定写 {kind, interval_sec, step, min, max}\n"
         % (slave["name"], slave["unitId"], slave["port"],
-           AREA_LABEL[area], area, len(own)))
+           AREA_LABEL[area], area, slave[COUNT_KEY[area]]))
     doc = {"export_kind": "points", "device_name": slave["name"], "area": area,
+           "count": slave[COUNT_KEY[area]],
            "points": [point_to_yaml(p) for p in own]}
     return header + yaml_dump(doc)
 
@@ -879,13 +883,32 @@ def parse_slave_points_yaml_full(text, default_area=None, allow_device=False):
 
 
 def parse_slave_template_points(text):
-    """点位模板 YAML -> 点位列表（严格校验，同本区导入）。
+    """点位模板 YAML -> (覆盖点位列表, counts 生成数量)。
 
-    模板两种写法都认：整台从站设备 YAML（device: 下带 points，
-    设备名/Unit/端口以新建表单为准，只取点位），或只有 points: 列表。
+    模板两种写法都认：整台从站设备 YAML（device: 下带 counts + points，
+    设备名/Unit/端口/协议以新建表单为准），或只有 points: 列表。
+    counts 决定每区生成多少个点位（地址从 0 起连续、默认属性），
+    points 覆盖同区同地址点位的名称/模拟行为/小数/单位等配置。
+    存储不展开：配置只存 counts + 覆盖点位，界面按 counts 展示全部地址。
     """
     entries, _areas = parse_slave_points_yaml_full(text, default_area=None,
                                                    allow_device=True)
-    if not entries:
-        raise ValueError("模板里没有点位（points 为空）。")
-    return entries
+    doc = yaml_load(text)
+    root = doc if isinstance(doc, dict) else {}
+    device = root.get("device") if isinstance(root.get("device"), dict) else root
+    counts_raw = device.get("counts") if isinstance(device.get("counts"), dict) else {}
+    counts = {}
+    for area in AREAS:
+        v = counts_raw.get(area, 0)
+        counts[area] = _strict_int(v, "模板 counts.%s" % area, 0, 65536)
+    if not entries and not any(counts.values()):
+        raise ValueError("模板里没有点位（counts 全为 0 且 points 为空）。")
+    return entries, counts
+
+
+def slave_points_yaml_count(text):
+    """从站点位文件顶层 count（本区生成数量）；没写返回 None。"""
+    doc = yaml_load(text)
+    if isinstance(doc, dict) and doc.get("count") is not None:
+        return _strict_int(doc["count"], "count（本区生成点位数量）", 0, 65536)
+    return None
